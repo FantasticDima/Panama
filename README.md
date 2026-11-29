@@ -176,7 +176,5 @@ by the loader.
   the J2ME VM, class library and synthesizer (CC0 1.0).
 - [libctru](https://github.com/devkitPro/libctru) and devkitARM for the 3DS
   toolchain and libraries.
-- The earlier phoneME experiment lives in `phoneme-src/` and is not part of
-  the build.
 
 J2ME is a trademark of Oracle. Games are not included; use your own jars.
