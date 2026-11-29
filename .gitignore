@@ -1,0 +1,9 @@
+build/
+vendor/nano-java/build/
+vendor/nano-java/platform/*/build/
+vendor/nano-java/tests/build/
+*.o
+*.elf
+*.map
+build3ds.log
+phoneme-src/
