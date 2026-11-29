@@ -1,0 +1,102 @@
+/*
+ * settings.c - per-game settings kept next to the jar ("<jar>.ini").
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ctr_platform.h"
+
+void ctr_settings_defaults(CtrSettings *s)
+{
+    s->w = 240;
+    s->h = 320;
+    s->rotate = -1;      /* auto: turn portrait canvases */
+    s->show_fps = false;
+    s->volume = 80;
+}
+
+static void ini_path(const char *jar, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s.ini", jar);
+}
+
+static int parse_rotate(const char *v)
+{
+    if (!strcasecmp(v, "auto"))
+        return -1;
+    if (!strcasecmp(v, "on") || !strcasecmp(v, "1") || !strcasecmp(v, "yes"))
+        return 1;
+    return 0;
+}
+
+void ctr_settings_load(const char *jar, CtrSettings *s)
+{
+    ctr_settings_defaults(s);
+    if (!jar)
+        return;
+
+    char path[320];
+    ini_path(jar, path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '=');
+        if (!eq)
+            continue;
+        *eq = 0;
+        char *key = line;
+        char *val = eq + 1;
+        while (*key == ' ' || *key == '\t')
+            key++;
+        char *ke = key + strlen(key);
+        while (ke > key && (ke[-1] == ' ' || ke[-1] == '\t'))
+            *--ke = 0;
+        while (*val == ' ' || *val == '\t')
+            val++;
+        char *ve = val + strlen(val);
+        while (ve > val && (ve[-1] == ' ' || ve[-1] == '\t' ||
+                            ve[-1] == '\r' || ve[-1] == '\n'))
+            *--ve = 0;
+
+        if (!strcasecmp(key, "width"))
+            s->w = atoi(val);
+        else if (!strcasecmp(key, "height"))
+            s->h = atoi(val);
+        else if (!strcasecmp(key, "rotate"))
+            s->rotate = parse_rotate(val);
+        else if (!strcasecmp(key, "fps"))
+            s->show_fps = atoi(val) != 0;
+        else if (!strcasecmp(key, "volume"))
+            s->volume = atoi(val);
+    }
+    fclose(f);
+
+    if (s->w < 96 || s->w > 640)
+        s->w = 240;
+    if (s->h < 96 || s->h > 640)
+        s->h = 320;
+    if (s->volume < 0 || s->volume > 100)
+        s->volume = 80;
+}
+
+void ctr_settings_save(const char *jar, const CtrSettings *s)
+{
+    if (!jar)
+        return;
+    char path[320];
+    ini_path(jar, path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f, "# J2ME 3DS settings for this game\n");
+    fprintf(f, "# width/height: the phone screen the game draws to (240x320 is common)\n");
+    fprintf(f, "# rotate: auto, on or off (portrait canvases are turned by default)\n");
+    fprintf(f, "width=%d\nheight=%d\n", s->w, s->h);
+    fprintf(f, "rotate=%s\n", s->rotate < 0 ? "auto" : (s->rotate ? "on" : "off"));
+    fprintf(f, "fps=%d\nvolume=%d\n", s->show_fps ? 1 : 0, s->volume);
+    fclose(f);
+}
