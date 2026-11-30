@@ -81,3 +81,5 @@ The Nano Java host test suite can be run with:
 
 Panama is an homebrew app and does not include games. Some MIDlets may need a
 different screen size or use APIs the runtime does not provide, even tho that's very rare, i am working on fixing it.
+
+AI has helped this months long project, Github Copilot was finally (and only) used for faster commits for the repo, purely for simplicity of use. 
