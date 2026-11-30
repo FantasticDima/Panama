@@ -75,7 +75,7 @@ The Nano Java host test suite can be run with:
   display, storage, and audio layers.
 - `scripts/build-3ds.sh` builds the 3DS app; `scripts/make-art.py` creates its
   icon and banner artwork.
-- `output/` contains the ready-to-use 3DS packages.
+- `output/` contains the ready-to-use 3DS packages (Which you can also find in the releases).
 
-Panama is homebrew and does not include games. Some MIDlets may need a
-different screen size or use APIs the runtime does not provide.
+Panama is an homebrew app and does not include games. Some MIDlets may need a
+different screen size or use APIs the runtime does not provide, even tho that's very rare, i am working on fixing it.
