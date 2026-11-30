@@ -1,3 +1,5 @@
+<img width="2172" height="724" alt="Panama-logo" src="https://github.com/user-attachments/assets/1ef692dc-f9c1-4ba3-a6f7-7c7c4f891631" />
+
 # Panama
 
 Panama runs J2ME games and apps on a homebrew Nintendo 3DS. It uses the Nano
