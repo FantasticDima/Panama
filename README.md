@@ -6,7 +6,7 @@ Java runtime in `vendor/nano-java` and accepts MIDlet `.jar` files.
 ## Install
 
 Copy `output/Panama.3dsx` to the SD card's `3ds` folder and launch it from the
-Homebrew Launcher. If you have a built `output/Panama.cia`, install that with
+Homebrew Launcher. Alternatively, use `output/Panama.cia`, install that with
 your usual CIA installer instead.
 
 Put game jars in `sdmc:/3ds/j2me/apps/`. Panama reads the MIDlet details from
