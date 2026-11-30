@@ -31,15 +31,12 @@ void ctr_settings_save(const char *jar, const CtrSettings *s);
 void ctr_platform_init(void);
 void ctr_storage_init(void);
 
-/* Consoles: the launcher uses the top and bottom screens, the keypad and
- * the pause menu use the bottom one while a game runs. */
+/* Sets up the two screens: the libctru consoles (used for the runtime log)
+ * and the character-cell UI the launcher and the in-game panels draw with. */
 void ctr_console_init(void);
-void ctr_console_use_top(void);
-void ctr_console_use_bottom(void);
-void ctr_console_clear_bottom(void);
-void ctr_console_present_bottom(void);
-void ctr_console_present_top(void);
-void ctr_log_tail(int lines);
+/* Copies the last `lines` lines of the runtime log into dst (NUL
+ * terminated) and returns the number of lines copied. */
+int ctr_log_tail_text(char *dst, size_t cap, int lines);
 
 /* Screen/audio lifetime of one MIDlet session. */
 void ctr_session_start(const CtrSettings *s, const char *jar);

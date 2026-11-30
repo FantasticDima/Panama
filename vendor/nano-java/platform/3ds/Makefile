@@ -17,16 +17,18 @@ TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules
 
 #---------------------------------------------------------------------------------
-TARGET		:=	j2me-3ds
+TARGET		:=	Panama
 BUILD		:=	build
 SOURCES		:=	source \
 				../../src/vm ../../src/util ../../src/midp ../../src/audio
 DATA		:=	../../build/3ds-data
 INCLUDES	:=	source
 
-APP_TITLE	:=	J2ME Loader
-APP_DESCRIPTION	:=	Run J2ME (MIDP) applications
+APP_TITLE	:=	Panama
+APP_DESCRIPTION	:=	J2ME Loader
 APP_AUTHOR	:=	dimam
+# Absolute: the recursive make runs with the build directory as cwd.
+APP_ICON	:=	$(TOPDIR)/cia/icon.png
 
 #---------------------------------------------------------------------------------
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft

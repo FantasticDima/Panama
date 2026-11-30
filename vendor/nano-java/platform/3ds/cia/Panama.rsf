@@ -1,0 +1,29 @@
+# ROM spec file for makerom: turns Panama.elf into Panama.cia, the package
+# that installs on the 3DS home menu.
+#
+# The UniqueId becomes the low half of the title id (00040000 00f3a0) and
+# has to stay below 0x40000, the application range. The value is fixed so
+# upgrades replace the previous install instead of adding a second icon.
+# Category "Application" makes the home menu treat it as a normal game; the
+# logo is the generic Homebrew one because we have no Nintendo license.
+
+BasicInfo:
+  Title                   : "Panama"
+  CompanyCode             : "00"
+  ProductCode             : "CTR-H-PANM"
+  ContentType             : Application
+  Logo                    : Homebrew
+
+TitleInfo:
+  UniqueId                : 0x00f3a0
+  Category                : Application
+
+Option:
+  UseOnSD                 : true
+  FreeProductCode         : true
+  MediaFootPadding        : true
+  EnableCrypt             : false
+
+SystemControlInfo:
+  # The interpreter and the class library need more than the 16 KB default.
+  StackSize               : 0x00040000

@@ -1,4 +1,4 @@
-# J2ME Loader — Nintendo 3DS platform layer
+# Panama — Nintendo 3DS platform layer
 
 This directory adds a Nintendo 3DS (devkitARM / libctru) front end to the
 portable Nano Java runtime in `../../src`.
@@ -7,8 +7,9 @@ portable Nano Java runtime in `../../src`.
 
 | File | Purpose |
 | --- | --- |
-| `source/main.c` | Launcher: scans `sdmc:/3ds/j2me/apps`, parses jar manifests, settings editor, runs the selected MIDlet. |
-| `source/pal_3ds.c` | `src/pal/pal.h` implementation: time, storage, input, RGB565 blit, touch keypad, pause menu. |
+| `source/main.c` | Launcher: scans `sdmc:/3ds/j2me/apps`, parses jar manifests, draws the launcher UI, and runs the selected MIDlet. |
+| `source/ui.c`, `source/ui.h` | Character-cell UI shared by the launcher and the in-game controls. |
+| `source/pal_3ds.c` | `src/pal/pal.h` implementation: time, storage, input, RGB565 blit, touch keypad, and pause menu. |
 | `source/audio_3ds.c` | `pal_audio_*`: the runtime's 16-voice synthesizer mixed in software and streamed to NDSP. |
 | `source/vm_start.c` | VM/class library lifetime. Kept separate because `<3ds.h>` defines a `Thread` type that clashes with the VM's. |
 | `source/settings.c` | Per-game `.ini` files (`width`, `height`, `rotate`, `fps`, `volume`). |

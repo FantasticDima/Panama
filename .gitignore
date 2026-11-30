@@ -1,0 +1,9 @@
+# Nano Java build products
+vendor/nano-java/build/
+vendor/nano-java/platform/3ds/build/
+vendor/nano-java/platform/3ds/Panama.elf
+vendor/nano-java/platform/3ds/Panama.3dsx
+vendor/nano-java/platform/3ds/Panama.smdh
+
+# Local packaging tools
+tools/

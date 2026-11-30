@@ -21,6 +21,7 @@
 #include <time.h>
 
 #include "ctr_platform.h"
+#include "ui.h"
 #include "../../../src/pal/pal.h"
 
 #define TOP_W 400
@@ -46,7 +47,9 @@ void pal_console_write(const char *s, int len)
     }
 }
 
-void ctr_log_tail(int lines)
+/* Copies the last `lines` lines of the log into dst (NUL terminated) and
+ * returns the number of lines copied. */
+int ctr_log_tail_text(char *dst, size_t cap, int lines)
 {
     int start = log_len;
     while (start > 0 && lines > 0) {
@@ -56,7 +59,22 @@ void ctr_log_tail(int lines)
     }
     if (start > 0)
         start++;
-    fwrite(log_buf + start, 1, (size_t)(log_len - start), stdout);
+
+    size_t n = (size_t)(log_len - start);
+    if (n >= cap)
+        n = cap ? cap - 1 : 0;
+    if (n)
+        memcpy(dst, log_buf + start, n);
+    if (cap)
+        dst[n] = 0;
+
+    int count = 0;
+    for (size_t i = 0; i < n; i++)
+        if (dst[i] == '\n')
+            count++;
+    if (n && dst[n - 1] != '\n')
+        count++;
+    return count;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -65,33 +83,6 @@ void ctr_log_tail(int lines)
 static PrintConsole top_console;
 static PrintConsole bottom_console;
 
-/* The consoles draw here instead of into the live framebuffers. Each image
- * is copied over in one go when it is presented, so text and keypad redraws
- * never tear. Same RGB565 transposed layout as the framebuffers. */
-static uint16_t top_image[400 * 240];
-static uint16_t bottom_image[320 * 240];
-
-static void image_present(gfxScreen_t screen, const uint16_t *image, size_t bytes)
-{
-    uint16_t *fb = (uint16_t *)gfxGetFramebuffer(screen, GFX_LEFT, NULL, NULL);
-    if (!fb)
-        return;
-    memcpy(fb, image, bytes);
-    gfxFlushBuffers();
-    gfxScreenSwapBuffers(screen, true);
-    gspWaitForVBlank();
-}
-
-static void top_present(void)
-{
-    image_present(GFX_TOP, top_image, sizeof top_image);
-}
-
-static void bottom_present(void)
-{
-    image_present(GFX_BOTTOM, bottom_image, sizeof bottom_image);
-}
-
 void ctr_console_init(void)
 {
     consoleInit(GFX_BOTTOM, &bottom_console);
@@ -99,30 +90,21 @@ void ctr_console_init(void)
 
     gfxSetDoubleBuffering(GFX_TOP, true);
     gfxSetDoubleBuffering(GFX_BOTTOM, true);
-    top_console.frameBuffer = top_image;
-    bottom_console.frameBuffer = bottom_image;
+
+    /* The consoles draw into the same RGB565 images the cell UI renders
+     * into, so log output and the panels share one buffer and one swap. */
+    top_console.frameBuffer = ui_image(UI_TOP);
+    bottom_console.frameBuffer = ui_image(UI_BOTTOM);
+
+    ui_init();
 
     consoleSelect(&bottom_console);
     consoleClear();
-    bottom_present();
     consoleSelect(&top_console);
     consoleClear();
-    top_present();
     consoleSelect(&bottom_console);
-}
 
-void ctr_console_use_top(void) { consoleSelect(&top_console); }
-void ctr_console_use_bottom(void) { consoleSelect(&bottom_console); }
-void ctr_console_clear_bottom(void) { consoleClear(); }
-
-void ctr_console_present_bottom(void)
-{
-    bottom_present();
-}
-
-void ctr_console_present_top(void)
-{
-    top_present();
+    ui_present_all();
 }
 
 /* ------------------------------------------------------------------------ */
@@ -228,6 +210,7 @@ static int          out_w, out_h, ox, oy;
 static int         *src_x;   /* dest column -> canvas column (or row when turned) */
 static int         *src_y;   /* dest row    -> canvas row    (or column) */
 static bool         fps_on;
+static int          fps_value;
 static const char  *session_jar;
 
 static void free_tables(void)
@@ -368,18 +351,19 @@ void pal_present(const uint16_t *px, int w, int h)
         frames++;
         int64_t now = pal_time_ms();
         if ((uint64_t)now - win_start >= 1000) {
-            ctr_console_use_bottom();
-            printf("\x1b[1;32H%3d fps", frames);
+            fps_value = frames;
             frames = 0;
             win_start = (uint64_t)now;
+            keypad_draw();
         }
     }
 
-    /* Keep the bottom screen (soft keys, keypad, FPS) in sync. Its console
-     * renders into bottom_image, so one memcpy is all it needs. */
+    /* The keypad and the soft key labels live in the cell buffer; render it
+     * and copy the bottom image over in one go. */
+    ui_render(UI_BOTTOM);
     uint16_t *bfb = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
     if (bfb)
-        memcpy(bfb, bottom_image, sizeof bottom_image);
+        memcpy(bfb, ui_image(UI_BOTTOM), ui_image_size(UI_BOTTOM));
 
     gfxFlushBuffers();
     gfxScreenSwapBuffers(GFX_TOP, true);
@@ -395,11 +379,14 @@ void pal_soft_labels(const char *left, const char *right)
 /* ------------------------------------------------------------------------ */
 /* Touch keypad (bottom screen)                                             */
 
-/* Grid geometry, in screen pixels. Three columns of 104x32 cells. */
-#define KP_X0 8
-#define KP_Y0 32
-#define KP_CW 104
-#define KP_CH 32
+/* Three columns of 12x5 cells with an eight pixel gutter, four rows 48
+ * pixels apart. The pixel pitch is what the touch handler uses. */
+#define KP_X0   8
+#define KP_Y0   32
+#define KP_CW   104
+#define KP_CH   48
+#define KP_W    96
+#define KP_H    40
 #define KP_COLS 3
 #define KP_ROWS 4
 
@@ -412,59 +399,75 @@ static const int keypad_codes[KP_ROWS][KP_COLS] = {
 static const char keypad_text[KP_ROWS][KP_COLS] = {
     {'1', '2', '3'}, {'4', '5', '6'}, {'7', '8', '9'}, {'*', '0', '#'}
 };
+static const char *keypad_letters[KP_ROWS][KP_COLS] = {
+    {NULL,   "ABC",  "DEF"},
+    {"GHI",  "JKL",  "MNO"},
+    {"PQRS", "TUV",  "WXYZ"},
+    {NULL,   NULL,   NULL},
+};
 
 static char soft_left[24], soft_right[24];
 static int  touch_code;            /* key held through the touch screen */
 static int  show_touch_cell = -1;  /* cell highlighted while touched */
+static int  touch_soft;            /* 1 = left label, 2 = right label */
 
 static void keypad_draw(void)
 {
     if (!session_active)
         return;
 
-    char bar[41];
-    char left_txt[24], right_txt[24];
-    snprintf(left_txt, sizeof left_txt, "L: %.18s", soft_left[0] ? soft_left : "-");
-    snprintf(right_txt, sizeof right_txt, "R: %.18s", soft_right[0] ? soft_right : "-");
-    if (strlen(left_txt) > 18)
-        left_txt[18] = 0;
-    if (strlen(right_txt) > 18)
-        right_txt[18] = 0;
-    memset(bar, ' ', 40);
-    bar[40] = 0;
-    memcpy(bar + 1, left_txt, strlen(left_txt));
-    memcpy(bar + 40 - strlen(right_txt), right_txt, strlen(right_txt));
+    UiScreen *s = ui_screen(UI_BOTTOM);
+    ui_clear(s);
 
-    ctr_console_use_bottom();
-    consoleClear();
-    printf("\x1b[97mJ2ME 3DS");
-    if (fps_on)
-        printf("\x1b[1;32H  0 fps");
-    printf("\x1b[2;1H\x1b[97;44m%s\x1b[0m", bar);
+    /* Soft key bar: two labels in one frame, split in the middle. */
+    ui_box(s, 0, 0, 40, 3, UI_FRAME, UI_PANEL);
+    ui_cell(s, 20, 0, 0xc2, UI_FRAME, UI_PANEL);
+    ui_cell(s, 20, 1, UI_V, UI_FRAME, UI_PANEL);
+    ui_cell(s, 20, 2, 0xc1, UI_FRAME, UI_PANEL);
 
-    /* The cells line up with the touch grid: KP_X0 = 8 px = one text
-     * column, KP_Y0 = 32 px = four text rows, one cell = 13x4 characters. */
+    bool lh = touch_soft == 1;
+    bool rh = touch_soft == 2;
+    uint16_t lbg = lh ? UI_SEL_BG : UI_PANEL;
+    uint16_t rbg = rh ? UI_SEL_BG : UI_PANEL;
+
+    if (lh)
+        ui_fill(s, 1, 1, 19, 1, ' ', UI_SEL_FG, UI_SEL_BG);
+    if (rh)
+        ui_fill(s, 21, 1, 18, 1, ' ', UI_SEL_FG, UI_SEL_BG);
+
+    /* Labels are centred in their half, the way a phone shows them. */
+    ui_text_mid(s, 1, 19, 1, lh ? UI_SEL_FG : UI_WHITE, lbg,
+                soft_left[0] ? soft_left : "-");
+    ui_text_mid(s, 21, 18, 1, rh ? UI_SEL_FG : UI_WHITE, rbg,
+                soft_right[0] ? soft_right : "-");
+
+    /* The twelve keys, laid out like a phone pad. */
     for (int r = 0; r < KP_ROWS; r++) {
-        int row = 5 + r * 4;
         for (int c = 0; c < KP_COLS; c++) {
-            int col = 2 + c * 13;
+            int x = (KP_X0 + c * KP_CW) / 8;
+            int y = (KP_Y0 + r * KP_CH) / 8;
             bool held = show_touch_cell == r * KP_COLS + c;
-            for (int line = 0; line < 4; line++) {
-                printf("\x1b[%d;%dH%s", row + line, col,
-                       held ? "\x1b[30;47m" : "\x1b[97;44m");
-                for (int i = 0; i < 13; i++)
-                    putchar(' ');
-            }
-            printf("\x1b[%d;%dH%s%c", row + 1, col + 6,
-                   held ? "\x1b[30;47m" : "\x1b[97;44m", keypad_text[r][c]);
+            uint16_t bg = held ? UI_SEL_BG : UI_PANEL;
+            uint16_t fg = held ? UI_SEL_FG : UI_FRAME;
+            char digit[2] = { keypad_text[r][c], 0 };
+
+            ui_box(s, x, y, 12, 5, fg, bg);
+            ui_text_mid(s, x + 1, 10,
+                        keypad_letters[r][c] ? y + 1 : y + 2,
+                        held ? UI_SEL_FG : UI_WHITE, bg, digit);
+            if (keypad_letters[r][c])
+                ui_text_mid(s, x + 1, 10, y + 3, held ? UI_SEL_FG : UI_TEXT,
+                            bg, keypad_letters[r][c]);
         }
     }
 
-    printf("\x1b[0m\x1b[21;1HA fire   B soft right   START soft left");
-    printf("\x1b[22;1HX 5   Y 0   L *   R #   touch keypad");
-    printf("\x1b[23;1HD-pad / circle pad: arrows");
-    printf("\x1b[24;1HSELECT: menu");
-    bottom_present();
+    ui_text(s, 1, 27, UI_DIM, UI_BG, "X=5  Y=0  L=*  R=#");
+    if (fps_on) {
+        char fb[16];
+        snprintf(fb, sizeof fb, "%3d FPS", fps_value);
+        ui_text_right(s, 38, 27, UI_ACCENT, UI_BG, fb);
+    }
+    ui_text_mid(s, 1, 38, 28, UI_DIM, UI_BG, "SELECT: pause menu");
 }
 
 void ctr_keypad_set_labels(const char *left, const char *right)
@@ -478,6 +481,7 @@ void ctr_keypad_reset(void)
 {
     soft_left[0] = soft_right[0] = 0;
     touch_code = 0;
+    touch_soft = 0;
     show_touch_cell = -1;
     keypad_draw();
 }
@@ -485,13 +489,14 @@ void ctr_keypad_reset(void)
 /* Returns the MIDP key code at (x, y), or 0. */
 static int keypad_hit(int x, int y)
 {
-    if (y >= KP_Y0 && y < KP_Y0 + KP_ROWS * KP_CH) {
-        int c = (x - KP_X0) / KP_CW;
-        int r = (y - KP_Y0) / KP_CH;
-        if (c >= 0 && c < KP_COLS && r >= 0 && r < KP_ROWS)
-            return keypad_codes[r][c];
-    }
-    return 0;
+    int ry = y - KP_Y0;
+    int rx = x - KP_X0;
+
+    if (ry < 0 || ry >= KP_ROWS * KP_CH || rx < 0)
+        return 0;
+    if (ry % KP_CH >= KP_H || rx % KP_CW >= KP_W)
+        return 0;                       /* the gutter between the keys */
+    return keypad_codes[ry / KP_CH][rx / KP_CW];
 }
 
 /* ------------------------------------------------------------------------ */
@@ -567,21 +572,36 @@ static void release_all(void)
         push_event(EV_KEY_UP, touch_code, 0);
         touch_code = 0;
     }
+    touch_soft = 0;
     show_touch_cell = -1;
 }
 
 static void menu_draw(const CtrSettings *s, bool rotated)
 {
-    consoleClear();
-    printf("\x1b[97m  Paused\n\n");
-    printf("  A        resume\n");
-    printf("  X        screen rotation: %s\n", rotated ? "on" : "off");
-    printf("  Y        FPS counter: %s\n", s->show_fps ? "on" : "off");
-    printf("  B        quit to the launcher\n\n");
-    printf("  %dx%d canvas, %s\n", s->w, s->h,
-           s->rotate < 0 ? "auto rotation" : "rotation fixed");
-    printf("\n  SELECT also resumes.");
-    bottom_present();
+    UiScreen *u = ui_screen(UI_BOTTOM);
+    const int w = 34, h = 13;
+    const int x = (u->w - w) / 2;
+    const int y = (u->h - h) / 2;
+
+    ui_texture(u, UI_RGB(56, 56, 72), UI_BG);
+    ui_dialog(u, x, y, w, h, "PAUSED");
+
+    ui_text(u, x + 2, y + 3, UI_ACCENT, UI_PANEL, "A");
+    ui_text(u, x + 6, y + 3, UI_TEXT, UI_PANEL, "Resume");
+    ui_text(u, x + 2, y + 5, UI_ACCENT, UI_PANEL, "X");
+    ui_text(u, x + 6, y + 5, UI_TEXT, UI_PANEL, "Screen rotation");
+    ui_text_right(u, x + w - 3, y + 5, rotated ? UI_WHITE : UI_DIM, UI_PANEL,
+                  rotated ? "on" : "off");
+    ui_text(u, x + 2, y + 7, UI_ACCENT, UI_PANEL, "Y");
+    ui_text(u, x + 6, y + 7, UI_TEXT, UI_PANEL, "FPS counter");
+    ui_text_right(u, x + w - 3, y + 7, s->show_fps ? UI_WHITE : UI_DIM,
+                  UI_PANEL, s->show_fps ? "on" : "off");
+    ui_text(u, x + 2, y + 9, UI_ACCENT, UI_PANEL, "B");
+    ui_text(u, x + 6, y + 9, UI_TEXT, UI_PANEL, "Quit to launcher");
+
+    ui_hline(u, x + 1, y + 10, w - 2, UI_H, UI_DIM, UI_PANEL);
+    ui_printf(u, x + 2, y + 11, UI_DIM, UI_PANEL, "%dx%d  %s", s->w, s->h,
+              s->rotate < 0 ? "auto rotate" : "rotate fixed");
 }
 
 void ctr_menu_run(CtrSettings *s, const char *jar)
@@ -590,8 +610,8 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
     bool rotated = (s->rotate < 0 ? (canvas_h > canvas_w) : s->rotate) != 0;
     release_all();
 
-    ctr_console_use_bottom();
     menu_draw(s, rotated);
+    ui_present(UI_BOTTOM);
 
     for (;;) {
         gspWaitForVBlank();
@@ -607,13 +627,16 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
             if (jar)
                 ctr_settings_save(jar, s);
             menu_draw(s, rotated);
+            ui_present(UI_BOTTOM);
         }
         if (k & KEY_Y) {
             s->show_fps = !s->show_fps;
             fps_on = s->show_fps;
+            fps_value = 0;
             if (jar)
                 ctr_settings_save(jar, s);
             menu_draw(s, rotated);
+            ui_present(UI_BOTTOM);
         }
         if (k & KEY_B) {
             paused_ms += (uint64_t)raw_ms() - start;
@@ -692,6 +715,7 @@ static void poll_hardware(void)
                     keypad_draw();
                 } else if (tp.py < KP_Y0) {
                     touch_code = tp.px < 160 ? -6 : -7;
+                    touch_soft = tp.px < 160 ? 1 : 2;
                     push_event(EV_KEY_DOWN, touch_code, 0);
                     keypad_draw();
                 } else {
@@ -703,9 +727,11 @@ static void poll_hardware(void)
         /* Stylus lifted: release the key and accept a new touch next time. */
         touching = false;
         touch_consumed = false;
-        if (touch_code) {
-            push_event(EV_KEY_UP, touch_code, 0);
+        if (touch_code || touch_soft) {
+            if (touch_code)
+                push_event(EV_KEY_UP, touch_code, 0);
             touch_code = 0;
+            touch_soft = 0;
             show_touch_cell = -1;
             keypad_draw();
         }
@@ -730,12 +756,19 @@ bool pal_poll_event(NjEvent *ev)
 
 void ctr_fatal(const char *msg)
 {
-    ctr_console_use_bottom();
-    consoleClear();
-    printf("\x1b[97;41m J2ME 3DS stopped \x1b[0m\n\n");
-    ctr_log_tail(12);
-    printf("\n%s\n\nPress START to exit.", msg);
-    bottom_present();
+    char log[2048];
+    UiScreen *u = ui_screen(UI_BOTTOM);
+    const UiHint hint[] = { { "START", "exit" } };
+
+    ctr_log_tail_text(log, sizeof log, 14);
+
+    ui_panel(u, "STOPPED", "PANAMA");
+    ui_text(u, 2, 4, UI_ACCENT, UI_PANEL, "The runtime stopped.");
+    ui_text_block(u, 2, 6, u->w - 4, 16, UI_TEXT, UI_PANEL, log);
+    ui_textn(u, 2, 23, u->w - 4, UI_WHITE, UI_PANEL, msg);
+    ui_panel_status(u, hint, 1);
+    ui_present(UI_BOTTOM);
+
     for (;;) {
         gspWaitForVBlank();
         hidScanInput();
@@ -757,6 +790,7 @@ void pal_fatal(const char *msg)
 void ctr_platform_init(void)
 {
     gfxInitDefault();
+    gfxSetWide(false);      /* the UI is laid out for 400x240 */
     build_lut();
     ctr_console_init();
     ctr_storage_init();

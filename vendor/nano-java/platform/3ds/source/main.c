@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include "ctr_platform.h"
+#include "ui.h"
 #include "../../../src/util/zip.h"
 
 #define MAX_APPS 64
@@ -245,56 +246,166 @@ static void scan_apps(void)
 /* ------------------------------------------------------------------------ */
 /* Launcher UI                                                              */
 
+#define LIST_ROWS 22
+#define LIST_W    37
+
+static const UiHint top_hints[] = {
+    { "A", "run" }, { "X", "settings" }, { "START", "rescan" },
+    { "B", "exit" },
+};
+static const UiHint list_hints[] = {
+    { "A", "run" }, { "X", "setup" }, { "START", "scan" }, { "B", "exit" },
+};
+
+/* A small coffee cup, used on the empty screen. */
+static void draw_cup(UiScreen *s, int x, int y)
+{
+    static const char *art[] = {
+        "  ( (   ",
+        "   ) )  ",
+        "........",
+        "|      |]",
+        "\\      /",
+        " `----' ",
+    };
+
+    for (int i = 0; i < 6; i++)
+        ui_text(s, x, y + i, UI_ACCENT, UI_PANEL, art[i]);
+}
+
 static void draw_details(const AppEntry *a)
 {
-    ctr_console_use_top();
-    consoleClear();
-    printf("\x1b[97m\x1b[1;1mJ2ME Loader\x1b[0m \x1b[37mfor Nintendo 3DS\n");
-    printf("\x1b[36m==================================================\x1b[0m\n\n");
-    printf("\x1b[97m%s\n", a->name);
-    printf("\x1b[37mVendor   %s\n", a->vendor);
-    printf("Version  %s\n", a->version);
-    if (a->hint_w)
-        printf("Screen   %dx%d (declared by the game)\n", a->hint_w, a->hint_h);
-    printf("MIDlets  %d\n\n", a->n_midlets);
-    int shown = a->n_midlets > 5 ? 5 : a->n_midlets;
-    for (int i = 0; i < shown; i++)
-        printf("\x1b[33m  %d. %s\x1b[37m\n     %s\n", i + 1,
-               a->midlet_name[i][0] ? a->midlet_name[i] : "(unnamed)",
-               a->midlet_class[i]);
-    if (a->n_midlets > shown)
-        printf("\x1b[37m  ... and %d more\n", a->n_midlets - shown);
+    UiScreen *s = ui_screen(UI_TOP);
 
-    printf("\n\x1b[36mControls\x1b[37m\n");
-    printf("  A fire   B soft right   START soft left\n");
-    printf("  X 5   Y 0   L *   R #   SELECT menu\n");
-    printf("  D-pad / circle pad: arrows, touch keypad below\n");
-    printf("\n\x1b[36mX on an app:\x1b[37m screen size, rotation, FPS.\n");
-    ctr_console_present_top();
+    ui_panel(s, "PANAMA", "J2ME LOADER");
+
+    if (!a) {
+        ui_text(s, 2, 5, UI_ACCENT, UI_PANEL, "NO APPLICATIONS");
+        ui_text(s, 2, 7, UI_TEXT, UI_PANEL, "No .jar files were found.");
+        ui_text(s, 2, 9, UI_TEXT, UI_PANEL, "Copy MIDlet suites to:");
+        ui_text(s, 4, 10, UI_WHITE, UI_PANEL, CTR_APP_DIR);
+        ui_text(s, 2, 12, UI_DIM, UI_PANEL, "Then press START to scan again.");
+        draw_cup(s, 38, 5);
+        ui_panel_status(s, top_hints, 4);
+        return;
+    }
+
+    ui_text(s, 2, 3, UI_ACCENT, UI_PANEL, "\x10");
+    ui_wrap(s, 4, 3, 44, 2, UI_WHITE, UI_PANEL, a->name);
+
+    ui_hline(s, 1, 6, 48, UI_H, UI_DIM, UI_PANEL);
+
+    /* One attribute per row, with a blank line between them. A single wide
+     * column reads better than two cramped ones when the values can be
+     * long vendor or version strings. */
+    ui_text(s, 2, 7, UI_DIM, UI_PANEL, "VENDOR");
+    ui_textn(s, 12, 7, 36, UI_TEXT, UI_PANEL, a->vendor);
+
+    ui_text(s, 2, 9, UI_DIM, UI_PANEL, "VERSION");
+    ui_textn(s, 12, 9, 36, UI_TEXT, UI_PANEL, a->version);
+
+    ui_text(s, 2, 11, UI_DIM, UI_PANEL, "SCREEN");
+    if (a->hint_w)
+        ui_printf(s, 12, 11, UI_TEXT, UI_PANEL, "%d x %d", a->hint_w,
+                  a->hint_h);
+    else
+        ui_text(s, 12, 11, UI_DIM, UI_PANEL, "not declared");
+
+    const char *base = strrchr(a->path, '/');
+    ui_text(s, 2, 13, UI_DIM, UI_PANEL, "FILE");
+    ui_textn(s, 12, 13, 36, UI_TEXT, UI_PANEL, base ? base + 1 : a->path);
+
+    /* The MIDlet list gets its own frame, so the lower half of the panel is
+     * a list pane instead of empty navy. The count sits on the frame. */
+    char count[16];
+    snprintf(count, sizeof count, "%d", a->n_midlets);
+    ui_box_title(s, 1, 15, 48, 12, "MIDLETS", count);
+
+    int shown = a->n_midlets > 5 ? 5 : a->n_midlets;
+    for (int i = 0; i < shown; i++) {
+        int y = 16 + i * 2;
+        const char *name = a->midlet_name[i][0] ? a->midlet_name[i]
+                                                : a->midlet_class[i];
+        ui_printf(s, 3, y, UI_ACCENT, UI_PANEL, "%d.", i + 1);
+        ui_textn(s, 6, y, 41, UI_WHITE, UI_PANEL, name);
+        ui_textn(s, 7, y + 1, 40, UI_DIM, UI_PANEL, a->midlet_class[i]);
+    }
+
+    ui_panel_status(s, top_hints, 4);
+}
+
+static void draw_scrollbar(UiScreen *s, int scroll)
+{
+    if (app_count <= LIST_ROWS)
+        return;
+
+    const int x = 38;
+    const int top = 5, track_h = LIST_ROWS - 2;
+
+    ui_cell(s, x, top, UI_UARROW, UI_DIM, UI_PANEL);
+    ui_cell(s, x, top + LIST_ROWS - 1, UI_DARROW, UI_DIM, UI_PANEL);
+
+    for (int i = 0; i < track_h; i++)
+        ui_cell(s, x, top + 1 + i, UI_SHADE, UI_RGB(64, 64, 80), UI_PANEL);
+
+    int thumb = track_h * LIST_ROWS / app_count;
+    if (thumb < 1)
+        thumb = 1;
+    if (thumb > track_h)
+        thumb = track_h;
+
+    int max_scroll = app_count - LIST_ROWS;
+    int pos = max_scroll > 0 ? (track_h - thumb) * scroll / max_scroll : 0;
+
+    for (int i = 0; i < thumb; i++)
+        ui_cell(s, x, top + 1 + pos + i, UI_BLOCK, UI_TEXT, UI_PANEL);
 }
 
 static void draw_list(int cursor, int scroll)
 {
-    ctr_console_use_bottom();
-    consoleClear();
-    printf("\x1b[97;44m %-38s\x1b[0m\n", "Applications on the SD card");
+    UiScreen *s = ui_screen(UI_BOTTOM);
+    char right[16];
 
-    const int rows = 18;
+    ui_panel(s, "APPS", NULL);
+    snprintf(right, sizeof right, "%d / %d", app_count ? cursor + 1 : 0,
+             app_count);
+    ui_text_right(s, s->w - 3, 1, UI_DIM, UI_PANEL, right);
+
     if (app_count == 0) {
-        printf("\n No .jar files found.\n\n Copy MIDlet suites to:\n   %s\n",
-               CTR_APP_DIR);
-    } else {
-        for (int i = 0; i < rows && scroll + i < app_count; i++) {
-            int idx = scroll + i;
-            const AppEntry *a = &apps[idx];
-            printf("%s\x1b[%sm%-36.36s\x1b[0m\n",
-                   idx == cursor ? "\x1b[30;47m>" : " ",
-                   idx == cursor ? "30;47" : "37", a->name);
-        }
+        ui_text(s, 3, 6, UI_ACCENT, UI_PANEL, "No .jar files found.");
+        ui_text(s, 3, 8, UI_TEXT, UI_PANEL, "Copy MIDlet suites to");
+        ui_text(s, 3, 9, UI_WHITE, UI_PANEL, CTR_APP_DIR);
+        ui_text(s, 3, 11, UI_DIM, UI_PANEL, "and press START.");
+        ui_panel_status(s, list_hints, 4);
+        return;
     }
-    printf("\x1b[29;1H\x1b[36m%d app(s)\x1b[0m\n", app_count);
-    printf("\x1b[30;1H\x1b[36mA run  X settings  START rescan  B exit\x1b[0m");
-    ctr_console_present_bottom();
+
+    /* A file-manager style column header, like the old DOS shells. */
+    ui_text(s, 2, 3, UI_DIM, UI_PANEL, "NAME");
+    ui_text_right(s, 36, 3, UI_DIM, UI_PANEL, "MIDLETS");
+    ui_hline(s, 1, 4, 37, UI_H, UI_DIM, UI_PANEL);
+
+    for (int i = 0; i < LIST_ROWS && scroll + i < app_count; i++) {
+        int idx = scroll + i;
+        int y = 5 + i;
+        bool sel = idx == cursor;
+        uint16_t fg = sel ? UI_SEL_FG : UI_TEXT;
+        uint16_t bg = sel ? UI_SEL_BG : UI_PANEL;
+        char count[8];
+
+        if (sel)
+            ui_select_row(s, 1, y, LIST_W);
+        ui_text(s, 2, y, sel ? UI_SEL_FG : UI_ACCENT, bg,
+                sel ? "\x10" : " ");
+        ui_textn(s, 4, y, 27, fg, bg, apps[idx].name);
+        if (strlen(apps[idx].name) > 27)
+            ui_text(s, 4 + 24, y, fg, bg, "...");
+        snprintf(count, sizeof count, "%d", apps[idx].n_midlets);
+        ui_text_right(s, 36, y, sel ? UI_SEL_FG : UI_DIM, bg, count);
+    }
+
+    draw_scrollbar(s, scroll);
+    ui_panel_status(s, list_hints, 4);
 }
 
 /* Lets the user choose one MIDlet of a suite. Returns false if cancelled,
@@ -302,15 +413,37 @@ static void draw_list(int cursor, int scroll)
 static bool choose_midlet(const AppEntry *a, const char **cls)
 {
     int cursor = 0;
+
     for (;;) {
-        ctr_console_use_bottom();
-        consoleClear();
-        printf("\x1b[97;44m %-38s\x1b[0m\n\n", "Choose a MIDlet");
-        for (int i = 0; i < a->n_midlets; i++)
-            printf("%s %-34.34s\n", i == cursor ? "\x1b[30;47m>" : " ",
-                   a->midlet_name[i][0] ? a->midlet_name[i] : a->midlet_class[i]);
-        printf("\n\x1b[36mA start   B cancel\x1b[0m");
-        ctr_console_present_bottom();
+        UiScreen *u = ui_screen(UI_BOTTOM);
+        const int w = 34;
+        const int h = a->n_midlets + 7;
+        const int x = (u->w - w) / 2;
+        const int y = (u->h - h) / 2;
+        const UiHint hint[] = { { "A", "start" }, { "B", "cancel" } };
+
+        ui_texture(u, UI_RGB(56, 56, 72), UI_BG);
+        ui_dialog(u, x, y, w, h, "SELECT MIDLET");
+
+        for (int i = 0; i < a->n_midlets; i++) {
+            int ry = y + 3 + i;
+            bool sel = i == cursor;
+            uint16_t fg = sel ? UI_SEL_FG : UI_TEXT;
+            uint16_t bg = sel ? UI_SEL_BG : UI_PANEL;
+
+            if (sel)
+                ui_select_row(u, x + 1, ry, w - 2);
+            ui_text(u, x + 2, ry, sel ? UI_SEL_FG : UI_ACCENT, bg,
+                    sel ? "\x10" : " ");
+            ui_textn(u, x + 4, ry, w - 6, fg, bg,
+                     a->midlet_name[i][0] ? a->midlet_name[i]
+                                          : a->midlet_class[i]);
+        }
+
+        ui_hline(u, x + 1, y + h - 3, w - 2, UI_H, UI_DIM, UI_PANEL);
+        ui_hints(u, x + 2, y + h - 2, w - 4, UI_PANEL, UI_ACCENT, UI_TEXT,
+                 hint, 2);
+        ui_present(UI_BOTTOM);
 
         gspWaitForVBlank();
         hidScanInput();
@@ -387,25 +520,44 @@ static int cycle_rotate(int r, int dir)
 
 static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
 {
-    ctr_console_use_bottom();
-    consoleClear();
-    printf("\x1b[97;44m %-38s\x1b[0m\n\n", "Game settings");
-    printf("%.39s\n\n", a->name);
+    UiScreen *u = ui_screen(UI_BOTTOM);
+    const int w = 34, h = 13;
+    const int x = (u->w - w) / 2;
+    const int y = (u->h - h) / 2;
 
-    const char *rotate = s->rotate < 0 ? "auto" : s->rotate ? "on" : "off";
-    printf("%s Screen size  %3dx%-3d\x1b[0m\n",
-           cursor == 0 ? "\x1b[30;47m>" : " ", s->w, s->h);
-    printf("%s Rotate       %s\x1b[0m\n",
-           cursor == 1 ? "\x1b[30;47m>" : " ", rotate);
-    printf("%s FPS counter  %s\x1b[0m\n",
-           cursor == 2 ? "\x1b[30;47m>" : " ", s->show_fps ? "on" : "off");
-    printf("\n");
-    printf("  Left / right changes the value.\n");
-    printf("  The rotation default turns portrait\n");
-    printf("  games sideways to fill the top screen.\n");
-    printf("\n  B  back (changes are kept)\n");
-    printf("  Y  restore the defaults\n");
-    ctr_console_present_bottom();
+    static const char *labels[3] = { "Screen size", "Rotation", "FPS counter" };
+    char values[3][20];
+
+    snprintf(values[0], sizeof values[0], "%d x %d", s->w, s->h);
+    snprintf(values[1], sizeof values[1], "%s",
+             s->rotate < 0 ? "auto" : s->rotate ? "on" : "off");
+    snprintf(values[2], sizeof values[2], "%s", s->show_fps ? "on" : "off");
+
+    ui_texture(u, UI_RGB(56, 56, 72), UI_BG);
+    ui_dialog(u, x, y, w, h, "SETTINGS");
+    ui_textn(u, x + 2, y + 3, w - 4, UI_DIM, UI_PANEL, a->name);
+
+    for (int i = 0; i < 3; i++) {
+        int ry = y + 5 + i;
+        bool sel = i == cursor;
+        uint16_t fg = sel ? UI_SEL_FG : UI_TEXT;
+        uint16_t bg = sel ? UI_SEL_BG : UI_PANEL;
+        char value[26];
+
+        if (sel)
+            ui_select_row(u, x + 1, ry, w - 2);
+
+        snprintf(value, sizeof value, "\x11 %s \x10", values[i]);
+
+        ui_text(u, x + 2, ry, sel ? UI_SEL_FG : UI_ACCENT, bg,
+                sel ? "\x10" : " ");
+        ui_text(u, x + 4, ry, fg, bg, labels[i]);
+        ui_text_right(u, x + w - 3, ry, sel ? UI_SEL_FG : UI_WHITE, bg, value);
+    }
+
+    ui_hline(u, x + 1, y + 9, w - 2, UI_H, UI_DIM, UI_PANEL);
+    ui_text(u, x + 2, y + 10, UI_DIM, UI_PANEL, "LEFT/RIGHT change a value.");
+    ui_text(u, x + 2, y + 11, UI_DIM, UI_PANEL, "Y defaults   B save & back");
 }
 
 static void edit_settings(AppEntry *a)
@@ -424,6 +576,7 @@ static void edit_settings(AppEntry *a)
     int cursor = 0;
     for (;;) {
         draw_settings(a, &s, cursor);
+        ui_present(UI_BOTTOM);
         gspWaitForVBlank();
         hidScanInput();
         u32 k = hidKeysDown();
@@ -483,12 +636,18 @@ static void launch(const AppEntry *a, void *stack_base)
 
     int rc = run_midlet(a->path, midlet, &s, stack_base);
     if (rc) {
-        ctr_console_use_bottom();
-        consoleClear();
-        printf("\x1b[97;41m The MIDlet stopped \x1b[0m\n\n");
-        ctr_log_tail(14);
-        printf("\nPress A to return to the launcher.");
-        ctr_console_present_bottom();
+        char log[2048];
+        UiScreen *u = ui_screen(UI_BOTTOM);
+        const UiHint hint[] = { { "A", "return to the launcher" } };
+
+        ctr_log_tail_text(log, sizeof log, 16);
+
+        ui_panel(u, "STOPPED", "PANAMA");
+        ui_text(u, 2, 4, UI_ACCENT, UI_PANEL, "The MIDlet stopped.");
+        ui_text_block(u, 2, 6, u->w - 4, 19, UI_TEXT, UI_PANEL, log);
+        ui_panel_status(u, hint, 1);
+        ui_present(UI_BOTTOM);
+
         for (;;) {
             gspWaitForVBlank();
             hidScanInput();
@@ -519,11 +678,9 @@ int main(int argc, char **argv)
     while (aptMainLoop()) {
         if (cursor != drawn_cursor || scroll != drawn_scroll ||
             app_count != drawn_count) {
-            AppEntry none;
-            memset(&none, 0, sizeof none);
-            snprintf(none.name, sizeof none.name, "No applications");
-            draw_details(app_count ? &apps[cursor] : &none);
+            draw_details(app_count ? &apps[cursor] : NULL);
             draw_list(cursor, scroll);
+            ui_present_all();
             drawn_cursor = cursor;
             drawn_scroll = scroll;
             drawn_count = app_count;
@@ -547,8 +704,8 @@ int main(int argc, char **argv)
             continue;
         if ((k & KEY_DOWN) && cursor + 1 < app_count) {
             cursor++;
-            if (cursor >= scroll + 18)
-                scroll = cursor - 17;
+            if (cursor >= scroll + LIST_ROWS)
+                scroll = cursor - (LIST_ROWS - 1);
         }
         if ((k & KEY_UP) && cursor > 0) {
             cursor--;
@@ -557,8 +714,8 @@ int main(int argc, char **argv)
         }
         if ((k & KEY_R) && cursor + 10 < app_count) {
             cursor += 10;
-            if (cursor >= scroll + 18)
-                scroll = cursor - 17;
+            if (cursor >= scroll + LIST_ROWS)
+                scroll = cursor - (LIST_ROWS - 1);
         }
         if ((k & KEY_L) && cursor >= 10) {
             cursor -= 10;
