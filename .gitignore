@@ -1,9 +1,20 @@
-# Nano Java build products
-vendor/nano-java/build/
-vendor/nano-java/platform/3ds/build/
-vendor/nano-java/platform/3ds/Panama.elf
-vendor/nano-java/platform/3ds/Panama.3dsx
-vendor/nano-java/platform/3ds/Panama.smdh
+# Build products
+build/
+*.o
+*.d
+*.elf
+*.map
+*.3dsx
+*.smdh
+output/*.cia
+output/*.jar
 
-# Local packaging tools
+# Generated home-menu art (regenerate with scripts/make-art.py)
+vendor/nano-java/platform/3ds/cia/icon.icn
+vendor/nano-java/platform/3ds/cia/banner.bnr
+
+# Local toolchain downloads (scripts/fetch-tools.sh)
 tools/
+
+# Host test binaries
+test/out/

@@ -249,12 +249,9 @@ static void scan_apps(void)
 #define LIST_ROWS 22
 #define LIST_W    37
 
-static const UiHint top_hints[] = {
-    { "A", "run" }, { "X", "settings" }, { "START", "rescan" },
+static const UiHint launcher_hints[] = {
+    { "A", "run" }, { "X", "setup" }, { "START", "rescan" },
     { "B", "exit" },
-};
-static const UiHint list_hints[] = {
-    { "A", "run" }, { "X", "setup" }, { "START", "scan" }, { "B", "exit" },
 };
 
 /* A small coffee cup, used on the empty screen. */
@@ -286,7 +283,7 @@ static void draw_details(const AppEntry *a)
         ui_text(s, 4, 10, UI_WHITE, UI_PANEL, CTR_APP_DIR);
         ui_text(s, 2, 12, UI_DIM, UI_PANEL, "Then press START to scan again.");
         draw_cup(s, 38, 5);
-        ui_panel_status(s, top_hints, 4);
+        ui_panel_status(s, launcher_hints, 4);
         return;
     }
 
@@ -331,7 +328,7 @@ static void draw_details(const AppEntry *a)
         ui_textn(s, 7, y + 1, 40, UI_DIM, UI_PANEL, a->midlet_class[i]);
     }
 
-    ui_panel_status(s, top_hints, 4);
+    ui_panel_status(s, launcher_hints, 4);
 }
 
 static void draw_scrollbar(UiScreen *s, int scroll)
@@ -376,7 +373,7 @@ static void draw_list(int cursor, int scroll)
         ui_text(s, 3, 8, UI_TEXT, UI_PANEL, "Copy MIDlet suites to");
         ui_text(s, 3, 9, UI_WHITE, UI_PANEL, CTR_APP_DIR);
         ui_text(s, 3, 11, UI_DIM, UI_PANEL, "and press START.");
-        ui_panel_status(s, list_hints, 4);
+        ui_panel_status(s, launcher_hints, 4);
         return;
     }
 
@@ -405,7 +402,7 @@ static void draw_list(int cursor, int scroll)
     }
 
     draw_scrollbar(s, scroll);
-    ui_panel_status(s, list_hints, 4);
+    ui_panel_status(s, launcher_hints, 4);
 }
 
 /* Lets the user choose one MIDlet of a suite. Returns false if cancelled,
@@ -521,7 +518,7 @@ static int cycle_rotate(int r, int dir)
 static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
 {
     UiScreen *u = ui_screen(UI_BOTTOM);
-    const int w = 34, h = 13;
+    const int w = 34, h = 17;
     const int x = (u->w - w) / 2;
     const int y = (u->h - h) / 2;
 
@@ -535,10 +532,10 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
 
     ui_texture(u, UI_RGB(56, 56, 72), UI_BG);
     ui_dialog(u, x, y, w, h, "SETTINGS");
-    ui_textn(u, x + 2, y + 3, w - 4, UI_DIM, UI_PANEL, a->name);
+    ui_textn(u, x + 2, y + 4, w - 4, UI_DIM, UI_PANEL, a->name);
 
     for (int i = 0; i < 3; i++) {
-        int ry = y + 5 + i;
+        int ry = y + 6 + i * 2;
         bool sel = i == cursor;
         uint16_t fg = sel ? UI_SEL_FG : UI_TEXT;
         uint16_t bg = sel ? UI_SEL_BG : UI_PANEL;
@@ -555,9 +552,9 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
         ui_text_right(u, x + w - 3, ry, sel ? UI_SEL_FG : UI_WHITE, bg, value);
     }
 
-    ui_hline(u, x + 1, y + 9, w - 2, UI_H, UI_DIM, UI_PANEL);
-    ui_text(u, x + 2, y + 10, UI_DIM, UI_PANEL, "LEFT/RIGHT change a value.");
-    ui_text(u, x + 2, y + 11, UI_DIM, UI_PANEL, "Y defaults   B save & back");
+    ui_hline(u, x + 1, y + 12, w - 2, UI_H, UI_DIM, UI_PANEL);
+    ui_text(u, x + 2, y + 13, UI_DIM, UI_PANEL, "LEFT/RIGHT change a value.");
+    ui_text(u, x + 2, y + 14, UI_DIM, UI_PANEL, "Y defaults   B save & back");
 }
 
 static void edit_settings(AppEntry *a)

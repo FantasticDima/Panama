@@ -6,8 +6,8 @@
 #   4. copy the .3dsx / .smdh into output/
 #   5. build Panama.cia for the home menu (needs makerom and bannertool)
 #
-# Step 5 is skipped with a note when makerom or bannertool is unavailable.
-# They can be installed on PATH or placed in a supported tools subdirectory.
+# Step 5 is skipped with a note when the tools are missing; run
+# scripts/fetch-tools.sh to download them into tools/.
 #
 # The icon and banner in platform/3ds/cia are generated art, committed as
 # PNG/WAV. Re-run "python scripts/make-art.py" after editing the drawings.
@@ -68,7 +68,7 @@ MAKEROM=$(find_tool makerom || true)
 
 if [ -n "$BANNERTOOL" ] && [ -n "$MAKEROM" ]; then
     echo "=== 5/5 home menu package ==="
-    "$BANNERTOOL" makesmdh -s "Panama" -l "Panama" -p "Dima" \
+    "$BANNERTOOL" makesmdh -s "Panama" -l "Panama" -p "dimam" \
         -i "$CIA/icon.png" -o "$CIA/icon.icn"
     "$BANNERTOOL" makebanner -i "$CIA/banner.png" -a "$CIA/banner.wav" \
         -o "$CIA/banner.bnr"
@@ -78,7 +78,7 @@ if [ -n "$BANNERTOOL" ] && [ -n "$MAKEROM" ]; then
     ls -l output/Panama.cia
 else
     echo "=== 5/5 skipped: makerom/bannertool not found ==="
-    echo "    install both tools or add them to PATH to build output/Panama.cia"
+    echo "    run scripts/fetch-tools.sh to also build output/Panama.cia"
 fi
 
 echo "OK"

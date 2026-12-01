@@ -198,7 +198,7 @@ void ui_box_title(UiScreen *s, int x, int y, int w, int h, const char *title,
         if (n > w - 8)
             n = w - 8;
         snprintf(buf, sizeof buf, " %.*s ", n, title);
-        ui_text(s, x + 2, y, UI_ACCENT, UI_PANEL, buf);
+        ui_text(s, x + 2, y, UI_TEXT, UI_PANEL, buf);
     }
     if (right && w > 8)
         ui_text_right(s, x + w - 4, y, UI_DIM, UI_PANEL, right);

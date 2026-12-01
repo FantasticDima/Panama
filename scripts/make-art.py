@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the Panama icon and home-menu banner.
+"""Draws the Panama icon and home-menu banner, and tunes the banner jingle.
 
 The art is generated instead of hand-painted so it stays crisp at 48x48 and
 can be tweaked without an image editor. Both files use the same coffee cup
@@ -10,6 +10,7 @@ and the same palette as the loader UI.
 Outputs:
     vendor/nano-java/platform/3ds/cia/icon.png     48x48
     vendor/nano-java/platform/3ds/cia/banner.png   256x128
+    vendor/nano-java/platform/3ds/cia/banner.wav   3.2 s stereo jingle
 """
 import math
 import os
@@ -194,22 +195,82 @@ def banner():
     return c
 
 
-def write_wav(path, seconds=0.5, rate=8000):
-    """Writes the banner's silent tune.
+def write_wav(path, rate=32000, seconds=1.9):
+    """Writes the banner jingle: a warm two-note coffee bell.
 
-    bannertool 1.2.2 refuses to build a banner without audio, and the 3DS
-    banner format has a CWAV section anyway, so the home menu gets half a
-    second of silence instead of a jingle.
+    The home menu starts the banner audio when the icon is selected. The
+    chime is followed by a short quiet tail (the 3DS banner format allows at
+    most three seconds of two-channel audio), and it is synthesised here
+    instead of shipped as a recording so the file stays small and the tuning
+    is written down.
     """
-    frames = b"\x00\x00" * int(rate * seconds)
+    import random
+
+    n = int(rate * seconds)
+    left = [0.0] * n
+    right = [0.0] * n
+
+    def add_note(start, freq, gain, decay, partials):
+        first = int(start * rate)
+        length = min(n - first, int(decay * 5.0 * rate))
+        attack = int(0.004 * rate)
+        for i in range(length):
+            t = i / rate
+            env = math.exp(-t / decay)
+            if i < attack:
+                env *= i / attack
+            s = 0.0
+            for ratio, amp in partials:
+                s += amp * math.sin(2.0 * math.pi * freq * ratio * t)
+            v = gain * env * s
+            left[first + i] += v
+            right[first + i] += v
+
+    # A soft service bell: C5 then G5, with the upper partials dying faster
+    # than the fundamental so it rings rather than buzzes.
+    add_note(0.00, 523.25, 0.50, 0.42,
+             ((1.0, 1.00), (2.0, 0.30), (3.0, 0.10), (4.16, 0.04)))
+    add_note(0.14, 783.99, 0.42, 0.55,
+             ((1.0, 1.00), (2.0, 0.26), (3.0, 0.08), (5.43, 0.03)))
+
+    # A short ceramic tick at the strike, and a little room around the tail.
+    rnd = random.Random(7)
+    tick = int(0.010 * rate)
+    for i in range(tick):
+        v = (rnd.random() * 2.0 - 1.0) * 0.05 * (1.0 - i / tick) ** 3
+        left[i] += v
+        right[i] += v
+
+    for delay, gain in ((0.045, 0.20), (0.090, 0.10), (0.150, 0.05)):
+        d = int(delay * rate)
+        for i in range(n - d):
+            left[i + d] += left[i] * gain
+            right[i + d] += right[i] * gain
+
+    peak = max(max(abs(v) for v in left), max(abs(v) for v in right), 1e-9)
+    scale = 0.72 / peak
+
+    # Fade the last 150 ms so the sample never ends on a step.
+    fade = int(0.15 * rate)
+    for i in range(max(0, n - fade), n):
+        k = (n - i) / fade
+        left[i] *= k
+        right[i] *= k
+
+    frames = bytearray()
+    for i in range(n):
+        l = int(max(-1.0, min(1.0, left[i] * scale)) * 32767)
+        r = int(max(-1.0, min(1.0, right[i] * scale)) * 32767)
+        frames += struct.pack("<hh", l, r)
+
     hdr = b"RIFF" + struct.pack("<I", 36 + len(frames)) + b"WAVEfmt "
-    hdr += struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+    hdr += struct.pack("<IHHIIHH", 16, 1, 2, rate, rate * 4, 4, 16)
     hdr += b"data" + struct.pack("<I", len(frames))
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(hdr + frames)
-    print("wrote %s (%0.1f s of silence)" % (path, seconds))
+    print("wrote %s (%0.1f s, %d Hz stereo)" % (path, seconds, rate))
 
 
 def write_png(path, canvas):

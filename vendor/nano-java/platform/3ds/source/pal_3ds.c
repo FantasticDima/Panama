@@ -461,13 +461,16 @@ static void keypad_draw(void)
         }
     }
 
-    ui_text(s, 1, 27, UI_DIM, UI_BG, "X=5  Y=0  L=*  R=#");
+    /* FPS sits in the gap above the pad, so the legend below it has a clear
+     * row of its own and nothing touches the screen edge. */
     if (fps_on) {
         char fb[16];
         snprintf(fb, sizeof fb, "%3d FPS", fps_value);
-        ui_text_right(s, 38, 27, UI_ACCENT, UI_BG, fb);
+        ui_text_right(s, 38, 3, UI_ACCENT, UI_BG, fb);
     }
-    ui_text_mid(s, 1, 38, 28, UI_DIM, UI_BG, "SELECT: pause menu");
+    ui_text(s, 1, 28, UI_DIM, UI_BG, "X=5  Y=0  L=*  R=#");
+    ui_text(s, 28, 28, UI_ACCENT, UI_BG, "SELECT");
+    ui_text(s, 35, 28, UI_DIM, UI_BG, "menu");
 }
 
 void ctr_keypad_set_labels(const char *left, const char *right)
@@ -579,7 +582,7 @@ static void release_all(void)
 static void menu_draw(const CtrSettings *s, bool rotated)
 {
     UiScreen *u = ui_screen(UI_BOTTOM);
-    const int w = 34, h = 13;
+    const int w = 34, h = 14;
     const int x = (u->w - w) / 2;
     const int y = (u->h - h) / 2;
 
