@@ -13,6 +13,9 @@ void ctr_settings_defaults(CtrSettings *s)
     s->h = 320;
     s->rotate = -1;      /* auto: turn portrait canvases */
     s->show_fps = false;
+    s->pointer = s->stereo = false;
+    s->font_scale = s->image_scale = 100;
+    s->room = 0;
     s->volume = 80;
 }
 
@@ -72,6 +75,16 @@ void ctr_settings_load(const char *jar, CtrSettings *s)
             s->show_fps = atoi(val) != 0;
         else if (!strcasecmp(key, "volume"))
             s->volume = atoi(val);
+        else if (!strcasecmp(key, "pointer"))
+            s->pointer = atoi(val) != 0;
+        else if (!strcasecmp(key, "stereo"))
+            s->stereo = atoi(val) != 0;
+        else if (!strcasecmp(key, "font_scale"))
+            s->font_scale = atoi(val);
+        else if (!strcasecmp(key, "image_scale"))
+            s->image_scale = atoi(val);
+        else if (!strcasecmp(key, "room"))
+            s->room = atoi(val);
     }
     fclose(f);
 
@@ -81,6 +94,12 @@ void ctr_settings_load(const char *jar, CtrSettings *s)
         s->h = 320;
     if (s->volume < 0 || s->volume > 100)
         s->volume = 80;
+    if (s->font_scale < 50 || s->font_scale > 200)
+        s->font_scale = 100;
+    if (s->image_scale < 50 || s->image_scale > 200)
+        s->image_scale = 100;
+    if (s->room < 0 || s->room > 99)
+        s->room = 0;
 }
 
 void ctr_settings_save(const char *jar, const CtrSettings *s)
@@ -98,5 +117,8 @@ void ctr_settings_save(const char *jar, const CtrSettings *s)
     fprintf(f, "width=%d\nheight=%d\n", s->w, s->h);
     fprintf(f, "rotate=%s\n", s->rotate < 0 ? "auto" : (s->rotate ? "on" : "off"));
     fprintf(f, "fps=%d\nvolume=%d\n", s->show_fps ? 1 : 0, s->volume);
+    fprintf(f, "pointer=%d\nstereo=%d\nfont_scale=%d\nimage_scale=%d\n",
+            s->pointer, s->stereo, s->font_scale, s->image_scale);
+    fprintf(f, "room=%d\n", s->room);
     fclose(f);
 }

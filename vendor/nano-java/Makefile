@@ -13,6 +13,9 @@ HOST_CC     ?= gcc
 HOST_CFLAGS := -std=c99 -O2 -g -Wall -Wextra -Wno-unused-parameter \
                -Wno-missing-field-initializers -D_POSIX_C_SOURCE=200809L
 HOST_LIBS   := -lm
+ifeq ($(LAN_TEST),1)
+HOST_CFLAGS += -DNJ_LAN_TEST
+endif
 
 CORE_SRC := $(wildcard src/vm/*.c src/util/*.c src/midp/*.c src/audio/*.c)
 HOST_SRC := $(CORE_SRC) $(wildcard platform/host/*.c)

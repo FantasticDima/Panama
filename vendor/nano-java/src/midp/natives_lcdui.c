@@ -10,6 +10,9 @@
 #include "gfx.h"
 #include "../vm/vm.h"
 #include "../util/png.h"
+#ifdef NJ_3DS
+#include "../../platform/3ds/source/ctr_platform.h"
+#endif
 
 #include <stdlib.h>
 
@@ -268,22 +271,36 @@ static bool alloc_pixels(Thread *t, Object *img, int w, int h, bool alpha)
 typedef struct {
     uint16_t *px;
     uint8_t  *alpha;
-    int       w;
+    int       w, h, src_w, src_h;
     bool      translucent;
 } DecodeCtx;
 
 static void png_row(void *vctx, int y, int x0, int step, const uint32_t *argb, int n)
 {
     DecodeCtx *d = vctx;
+    /* Expand source pixels into disjoint destination spans, including Adam7 passes. */
+    int top = y, bottom = y + 1;
+    if (d->h != d->src_h) {
+        top = (y * d->h + d->src_h - 1) / d->src_h;
+        bottom = ((y + 1) * d->h + d->src_h - 1) / d->src_h;
+    }
     for (int i = 0; i < n; i++) {
-        int      idx = y * d->w + x0 + i * step;
-        uint32_t p = argb[i];
-        d->px[idx] = gfx_pack(p);
-        if (d->alpha) {
-            d->alpha[idx] = (uint8_t)(p >> 24);
-            if ((p >> 24) != 255)
-                d->translucent = true;
+        int x = x0 + i * step, left = x, right = x + 1;
+        if (d->w != d->src_w) {
+            left = (x * d->w + d->src_w - 1) / d->src_w;
+            right = ((x + 1) * d->w + d->src_w - 1) / d->src_w;
         }
+        uint32_t p = argb[i];
+        for (int dy = top; dy < bottom; dy++)
+            for (int dx = left; dx < right; dx++) {
+                int idx = dy * d->w + dx;
+                d->px[idx] = gfx_pack(p);
+                if (d->alpha) {
+                    d->alpha[idx] = (uint8_t)(p >> 24);
+                    if ((p >> 24) != 255)
+                        d->translucent = true;
+                }
+            }
     }
 }
 
@@ -304,12 +321,21 @@ static int Image_decode(Thread *t, Slot *args, Slot *ret)
     PngInfo        info;
     if (!png_info(bytes, (uint32_t)len, &info))
         return NATIVE_OK;
-    if (!alloc_pixels(t, img, info.width, info.height, info.has_alpha))
+    int scale = 100;
+#ifdef NJ_3DS
+    scale = ctr_image_scale();
+#endif
+    int w = (info.width * scale + 50) / 100;
+    int h = (info.height * scale + 50) / 100;
+    if (!alloc_pixels(t, img, w, h, info.has_alpha))
         return NATIVE_OK;
     DecodeCtx d;
     d.px = ARRAY_DATA(GET_REF(img, F.img_pixels), uint16_t);
     d.alpha = info.has_alpha ? ARRAY_DATA(GET_REF(img, F.img_alpha), uint8_t) : NULL;
-    d.w = info.width;
+    d.w = w;
+    d.h = h;
+    d.src_w = info.width;
+    d.src_h = info.height;
     d.translucent = false;
     if (!png_decode(bytes, (uint32_t)len, png_row, &d))
         return NATIVE_OK;

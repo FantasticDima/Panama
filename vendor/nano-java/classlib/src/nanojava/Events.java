@@ -8,6 +8,7 @@ public final class Events {
     public static final int POINTER_DOWN = 3;
     public static final int POINTER_UP = 4;
     public static final int POINTER_DRAG = 5;
+    public static final int REFRESH = 7;
 
     private Events() {
     }

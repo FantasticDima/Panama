@@ -23,6 +23,7 @@
 #include "ctr_platform.h"
 #include "ui.h"
 #include "../../../src/pal/pal.h"
+#include "../../../src/midp/lan.h"
 
 #define TOP_W 400
 #define TOP_H 240
@@ -212,6 +213,13 @@ static int         *src_y;   /* dest row    -> canvas row    (or column) */
 static bool         fps_on;
 static int          fps_value;
 static const char  *session_jar;
+static int mirror_w, mirror_h, mirror_x, mirror_y;
+static int axes[4];
+static int wifi_status;
+static void reset_input(void);
+
+int ctr_font_scale(void) { return settings.font_scale; }
+int ctr_image_scale(void) { return settings.image_scale; }
 
 static void free_tables(void)
 {
@@ -251,6 +259,16 @@ void ctr_session_apply(const CtrSettings *s)
     if (out_h < 1) out_h = 1;
     ox = (TOP_W - out_w) / 2;
     oy = (TOP_H - out_h) / 2;
+    mirror_w = out_w > 320 ? 320 : out_w;
+    mirror_h = out_h * mirror_w / out_w;
+    if ((fps_on || settings.room) && mirror_h > 224) {
+        mirror_h = 224;
+        mirror_w = out_w * mirror_h / out_h;
+        if (!mirror_w) mirror_w = 1;
+    }
+    if (!mirror_h) mirror_h = 1;
+    mirror_x = (320 - mirror_w) / 2;
+    mirror_y = (240 - mirror_h) / 2;
 
     free_tables();
     src_x = malloc(sizeof(int) * (size_t)out_w);
@@ -276,6 +294,9 @@ void ctr_session_start(const CtrSettings *s, const char *jar)
     canvas_w = s->w > 0 ? s->w : 240;
     canvas_h = s->h > 0 ? s->h : 320;
     ctr_audio_set_volume(s->volume);
+    gfxSet3D(s->stereo);
+    wifi_status = lan_status();
+    reset_input();
     ctr_session_apply(s);
     ctr_keypad_reset();
 }
@@ -283,6 +304,7 @@ void ctr_session_start(const CtrSettings *s, const char *jar)
 void ctr_session_end(void)
 {
     session_active = false;
+    gfxSet3D(false);
     ctr_audio_silence();
     free_tables();
     clear_top();
@@ -295,6 +317,7 @@ void pal_screen_size(int *w, int *h)
 }
 
 static void keypad_draw(void);
+static void draw_status(UiScreen *s, int row);
 
 void pal_present(const uint16_t *px, int w, int h)
 {
@@ -334,7 +357,7 @@ void pal_present(const uint16_t *px, int w, int h)
     } else {
         /* Turn the canvas 90 degrees clockwise so portrait screens fill the
          * height: dest (dx, dy) shows canvas (cx = dy, cy = canvas_h - 1 - dx).
-         * The canvas is row-major, so its index is cx * canvas_w + cy. */
+         * The canvas is row-major, so its index is cy * canvas_w + cx. */
         for (int dy = 0; dy < out_h; dy++) {
             int cx = src_y[dy];
             int y = oy + dy;
@@ -358,12 +381,44 @@ void pal_present(const uint16_t *px, int w, int h)
         }
     }
 
-    /* The keypad and the soft key labels live in the cell buffer; render it
-     * and copy the bottom image over in one go. */
-    ui_render(UI_BOTTOM);
+    if (wifi_status != lan_status()) {
+        wifi_status = lan_status();
+        keypad_draw();
+    }
     uint16_t *bfb = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
-    if (bfb)
+    if (bfb && settings.pointer) {
+        memset(bfb, 0, 320 * 240 * sizeof *bfb);
+        if (fps_on || settings.room) {
+            UiScreen *s = ui_screen(UI_BOTTOM);
+            ui_clear(s);
+            draw_status(s, 0);
+            ui_render(UI_BOTTOM);
+            for (int x = 0; x < 320; x++)
+                memcpy(bfb + x * 240 + 232, ui_image(UI_BOTTOM) + x * 240 + 232,
+                       8 * sizeof *bfb);
+        }
+        for (int x = 0; x < mirror_w; x++) {
+            const uint16_t *col = fb + (ox + x * out_w / mirror_w) * 240 + 239 - oy;
+            uint16_t *dst = bfb + (mirror_x + x) * 240 + 239 - mirror_y;
+            for (int y = 0; y < mirror_h; y++)
+                dst[-y] = col[-(y * out_h / mirror_h)];
+        }
+    } else if (bfb) {
+        ui_render(UI_BOTTOM);
         memcpy(bfb, ui_image(UI_BOTTOM), ui_image_size(UI_BOTTOM));
+    }
+
+    /* A flat MIDP canvas at slider-controlled depth, with a fixed black surround. */
+    if (settings.stereo) {
+        uint16_t *right = (uint16_t *)gfxGetFramebuffer(GFX_TOP, GFX_RIGHT, NULL, NULL);
+        if (right && right != fb) {
+            int shift = (int)(osGet3DSliderState() * 6.0f);
+            if (shift < 0 || shift > 6) shift = 0;
+            size_t gap = shift * TOP_H * sizeof *fb;
+            memcpy(right, (char *)fb + gap, FB_PIXELS * sizeof *fb - gap);
+            memset(right + (TOP_W - shift) * TOP_H, 0, gap);
+        }
+    }
 
     gfxFlushBuffers();
     gfxScreenSwapBuffers(GFX_TOP, true);
@@ -410,6 +465,19 @@ static char soft_left[24], soft_right[24];
 static int  touch_code;            /* key held through the touch screen */
 static int  show_touch_cell = -1;  /* cell highlighted while touched */
 static int  touch_soft;            /* 1 = left label, 2 = right label */
+
+static void draw_status(UiScreen *s, int row)
+{
+    if (settings.room)
+        ui_printf(s, 1, row, wifi_status == 2 ? UI_SEL_BG : UI_ACCENT, UI_BG,
+                  "Room %02d  %s", settings.room,
+                  wifi_status == 2 ? "Connected" : wifi_status ? "Waiting" : "No Wi-Fi");
+    if (fps_on) {
+        char fb[16];
+        snprintf(fb, sizeof fb, "%3d FPS", fps_value);
+        ui_text_right(s, 38, row, UI_ACCENT, UI_BG, fb);
+    }
+}
 
 static void keypad_draw(void)
 {
@@ -463,11 +531,7 @@ static void keypad_draw(void)
 
     /* FPS sits in the gap above the pad, so the legend below it has a clear
      * row of its own and nothing touches the screen edge. */
-    if (fps_on) {
-        char fb[16];
-        snprintf(fb, sizeof fb, "%3d FPS", fps_value);
-        ui_text_right(s, 38, 3, UI_ACCENT, UI_BG, fb);
-    }
+    draw_status(s, 3);
     ui_text(s, 1, 28, UI_DIM, UI_BG, "X=5  Y=0  L=*  R=#");
     ui_text(s, 28, 28, UI_ACCENT, UI_BG, "SELECT");
     ui_text(s, 35, 28, UI_DIM, UI_BG, "menu");
@@ -525,6 +589,49 @@ static bool pad_dir[4];        /* up, down, left, right */
 static bool touching;
 static bool touch_consumed;
 static uint64_t last_poll_ms;
+static bool pointing;
+static int pointer_x, pointer_y;
+
+static void reset_input(void)
+{
+    q_head = q_tail = 0;
+    prev_held = hidKeysHeld();
+    touching = touch_consumed = (prev_held & KEY_TOUCH) != 0;
+    pointing = false;
+    memset(axes, 0, sizeof axes);
+    memset(pad_dir, 0, sizeof pad_dir);
+}
+
+static void pointer_release(void)
+{
+    if (pointing)
+        push_event(EV_POINTER_UP, pointer_x, pointer_y);
+    pointing = false;
+}
+
+static void pointer_move(int x, int y)
+{
+    if (!src_x || !src_y) return;
+    x -= mirror_x;
+    y -= mirror_y;
+    if (!pointing && (x < 0 || x >= mirror_w || y < 0 || y >= mirror_h)) {
+        touch_consumed = true;
+        return;
+    }
+    if (x < 0) x = 0;
+    if (x >= mirror_w) x = mirror_w - 1;
+    if (y < 0) y = 0;
+    if (y >= mirror_h) y = mirror_h - 1;
+    int sx = src_x[x * out_w / mirror_w];
+    int sy = src_y[y * out_h / mirror_h];
+    int cx = rotate ? sy : sx;
+    int cy = rotate ? canvas_h - 1 - sx : sy;
+    if (!pointing || cx != pointer_x || cy != pointer_y)
+        push_event(pointing ? EV_POINTER_DRAG : EV_POINTER_DOWN, cx, cy);
+    pointing = true;
+    pointer_x = cx;
+    pointer_y = cy;
+}
 
 static const struct {
     u32 mask;
@@ -563,6 +670,7 @@ static int turn_key(int code)
 
 static void release_all(void)
 {
+    pointer_release();
     for (int i = 0; i < N_PHYSICAL; i++)
         if (prev_held & physical_keys[i].mask)
             push_event(EV_KEY_UP, turn_key(physical_keys[i].code), 0);
@@ -582,7 +690,7 @@ static void release_all(void)
 static void menu_draw(const CtrSettings *s, bool rotated)
 {
     UiScreen *u = ui_screen(UI_BOTTOM);
-    const int w = 34, h = 14;
+    const int w = 34, h = 16;
     const int x = (u->w - w) / 2;
     const int y = (u->h - h) / 2;
 
@@ -602,8 +710,12 @@ static void menu_draw(const CtrSettings *s, bool rotated)
     ui_text(u, x + 2, y + 9, UI_ACCENT, UI_PANEL, "B");
     ui_text(u, x + 6, y + 9, UI_TEXT, UI_PANEL, "Quit to launcher");
 
-    ui_hline(u, x + 1, y + 10, w - 2, UI_H, UI_DIM, UI_PANEL);
-    ui_printf(u, x + 2, y + 11, UI_DIM, UI_PANEL, "%dx%d  %s", s->w, s->h,
+    ui_text(u, x + 2, y + 11, UI_ACCENT, UI_PANEL, "L");
+    ui_text(u, x + 6, y + 11, UI_TEXT, UI_PANEL, "Touch screen");
+    ui_text_right(u, x + w - 3, y + 11, UI_SEL_BG, UI_PANEL,
+                  s->pointer ? "pointer" : "keypad");
+    ui_hline(u, x + 1, y + 12, w - 2, UI_H, UI_DIM, UI_PANEL);
+    ui_printf(u, x + 2, y + 13, UI_DIM, UI_PANEL, "%dx%d  %s", s->w, s->h,
               s->rotate < 0 ? "auto rotate" : "rotate fixed");
 }
 
@@ -623,6 +735,12 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
         u32 k = hidKeysDown();
         if (k & (KEY_A | KEY_SELECT))
             break;
+        if (k & KEY_L) {
+            s->pointer = !s->pointer;
+            ctr_settings_save(jar, s);
+            menu_draw(s, rotated);
+            ui_present(UI_BOTTOM);
+        }
         if (k & KEY_X) {
             s->rotate = rotated ? 0 : 1;
             rotated = !rotated;
@@ -634,7 +752,7 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
         }
         if (k & KEY_Y) {
             s->show_fps = !s->show_fps;
-            fps_on = s->show_fps;
+            ctr_session_apply(s);
             fps_value = 0;
             if (jar)
                 ctr_settings_save(jar, s);
@@ -654,6 +772,12 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
     touching = (prev_held & KEY_TOUCH) != 0;
     touch_consumed = true;
     keypad_draw();
+    push_event(EV_REFRESH, 0, 0);
+}
+
+int ctr_axis(int axis)
+{
+    return axis >= 0 && axis < 4 ? axes[axis] : 0;
 }
 
 static void poll_hardware(void)
@@ -672,6 +796,11 @@ static void poll_hardware(void)
     u32 held = hidKeysHeld();
     u32 down = held & ~prev_held;
     u32 up = prev_held & ~held;
+    if (wifi_status != lan_status()) {
+        wifi_status = lan_status();
+        keypad_draw();
+        push_event(EV_REFRESH, 0, 0);
+    }
 
     /* SELECT opens the pause menu (it is not mapped to a phone key). */
     if (down & KEY_SELECT) {
@@ -691,9 +820,13 @@ static void poll_hardware(void)
     circlePosition cp = {0, 0}, cs = {0, 0};
     hidCircleRead(&cp);
     hidCstickRead(&cs);
+    axes[0] = cp.dx;
+    axes[1] = cp.dy;
+    axes[2] = cs.dx;
+    axes[3] = cs.dy;
     int dx = cp.dx + cs.dx;
     int dy = cp.dy + cs.dy;
-    bool want[4] = { dy < -55, dy > 55, dx < -55, dx > 55 };
+    bool want[4] = { dy > 55, dy < -55, dx < -55, dx > 55 };
     for (int d = 0; d < 4; d++) {
         if (want[d] != pad_dir[d]) {
             pad_dir[d] = want[d];
@@ -706,7 +839,9 @@ static void poll_hardware(void)
         if (!touch_consumed) {
             touchPosition tp;
             hidTouchRead(&tp);
-            if (!touching) {
+            if (settings.pointer) {
+                pointer_move(tp.px, tp.py);
+            } else if (!touching) {
                 touching = true;
                 int code = keypad_hit(tp.px, tp.py);
                 if (code) {
@@ -728,6 +863,7 @@ static void poll_hardware(void)
         }
     } else {
         /* Stylus lifted: release the key and accept a new touch next time. */
+        pointer_release();
         touching = false;
         touch_consumed = false;
         if (touch_code || touch_soft) {

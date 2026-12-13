@@ -7,12 +7,14 @@ portable Nano Java runtime in `../../src`.
 
 | File | Purpose |
 | --- | --- |
-| `source/main.c` | Launcher: scans `sdmc:/3ds/j2me/apps`, parses jar manifests, draws the launcher UI, and runs the selected MIDlet. |
+| `source/main.c` | Launcher: scans `sdmc:/3ds/j2me/apps`, matches JADs to jars, displays PNG icons and runs the selected MIDlet. |
 | `source/ui.c`, `source/ui.h` | Character-cell UI shared by the launcher and the in-game controls. |
 | `source/pal_3ds.c` | `src/pal/pal.h` implementation: time, storage, input, RGB565 blit, touch keypad, and pause menu. |
 | `source/audio_3ds.c` | `pal_audio_*`: the runtime's 16-voice synthesizer mixed in software and streamed to NDSP. |
 | `source/vm_start.c` | VM/class library lifetime. Kept separate because `<3ds.h>` defines a `Thread` type that clashes with the VM's. |
-| `source/settings.c` | Per-game `.ini` files (`width`, `height`, `rotate`, `fps`, `volume`). |
+| `source/settings.c` | Per-game `.ini` files; see [settings](../../../../README.md#per-game-settings). |
+| `source/camera.c`, `source/snapshot.c` | Capture one QVGA frame and encode it as a PNG. |
+| `source/network_3ds.c` | Start and stop libctru sockets for the room transport in `../../src/midp/lan.c`. |
 | `source/ctr_platform.h` | Shared declarations of the front end. |
 | `Makefile` | devkitARM build; embeds `build/3ds-data/classlib.bin`. |
 
@@ -40,10 +42,10 @@ revisiting `clear_top()` and the two write loops in `pal_present()`.
 ## Input notes
 
 MIDP key codes: arrows `-1`…`-4`, fire `-5`, left/right soft keys `-6`/`-7`.
-`SELECT` is not forwarded to the MIDlet; it opens the pause menu. Touch
-coordinates on the bottom screen are hit-tested against the drawn keypad
-grid (`KP_X0/KP_Y0/KP_CW/KP_CH`), which is also where the console drawing
-places the cells.
+`SELECT` opens the pause menu. Press `L` there to switch between keypad
+and pointer input. Pointer mode maps the bottom-screen mirror through the
+same scaling and rotation tables as the top screen, then sends MIDP press,
+drag and release events.
 
 ## Audio notes
 

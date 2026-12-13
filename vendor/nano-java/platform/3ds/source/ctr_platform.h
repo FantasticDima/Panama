@@ -20,12 +20,20 @@ typedef struct CtrSettings {
     int  w, h;      /* canvas size requested by the game (default 240x320) */
     int  rotate;    /* -1 = auto (portrait canvases are turned), 0 = off, 1 = on */
     bool show_fps;
+    bool pointer, stereo;
+    int font_scale, image_scale;
+    int room;
     int  volume;    /* 0-100, kept for the audio backend */
 } CtrSettings;
 
 void ctr_settings_defaults(CtrSettings *s);
 void ctr_settings_load(const char *jar, CtrSettings *s);
 void ctr_settings_save(const char *jar, const CtrSettings *s);
+char *ctr_read_jad(const char *path);
+int ctr_font_scale(void);
+int ctr_image_scale(void);
+bool ctr_snapshot(uint8_t *png);
+int ctr_axis(int axis);
 
 /* Starts video/audio/input and the SD card storage. Call once at boot. */
 void ctr_platform_init(void);
@@ -64,7 +72,7 @@ extern bool ctr_quit_session;
 /* Runs the MIDlet in jar_path and shuts the VM down afterwards; returns the
  * exit status (non-zero when the MIDlet failed). *failed is set in that
  * case too, after vm_shutdown. */
-int  ctr_run_vm(const char *jar, const char *midlet, const CtrSettings *s,
+int  ctr_run_vm(const char *jar, const char *jad, const char *midlet, const CtrSettings *s,
                 size_t heap, void *stack_base, bool *failed);
 void ctr_stop_vm(void);
 

@@ -263,9 +263,22 @@ static const char *const properties[][2] = {
     {"microedition.commports", ""},
     {"microedition.hostname", "localhost"},
     {"microedition.media.version", "1.1"},
+#if defined(NJ_3DS) || defined(NJ_LAN_TEST)
+    {"panama.lan", "1"},
+    {"bluetooth.api.version", "1.0"},
+    {"wireless.messaging.sms.smsc", "Panama"},
+#endif
+    {"microedition.io.file.FileConnection.version", "1.0"},
+    {"fileconn.dir.private", "file:///root/"},
+    {"fileconn.dir.memorycard", "file:///root/"},
     {"supports.mixing", "false"},
     {"supports.audio.capture", "false"},
+#ifdef NJ_3DS
+    {"supports.video.capture", "true"},
+    {"video.snapshot.encodings", "encoding=png&width=320&height=240"},
+#else
     {"supports.video.capture", "false"},
+#endif
     {"supports.recording", "false"},
     {NULL, NULL}
 };

@@ -217,13 +217,13 @@ static void ui_sep(UiScreen *s, int x, int y, int w, uint16_t fg, uint16_t bg)
 int ui_panel(UiScreen *s, const char *title, const char *right)
 {
     ui_clear(s);
-    ui_box2(s, 0, 0, s->w, s->h, UI_FRAME, UI_PANEL);
+    ui_fill(s, 0, 0, s->w, s->h, ' ', UI_TEXT, UI_PANEL);
+    ui_fill(s, 0, 0, s->w, 3, ' ', UI_TEXT, UI_PANEL_LO);
     if (title)
-        ui_text(s, 2, 1, UI_ACCENT, UI_PANEL, title);
+        ui_text(s, 2, 1, UI_SEL_BG, UI_PANEL_LO, title);
     if (right)
-        ui_text_right(s, s->w - 3, 1, UI_DIM, UI_PANEL, right);
-    ui_sep(s, 0, 2, s->w, UI_FRAME, UI_PANEL);
-    ui_sep(s, 0, s->h - 3, s->w, UI_FRAME, UI_PANEL);
+        ui_text_right(s, s->w - 3, 1, UI_DIM, UI_PANEL_LO, right);
+    ui_hline(s, 1, s->h - 3, s->w - 2, UI_H, UI_FRAME, UI_PANEL);
     return 3;
 }
 
@@ -439,8 +439,7 @@ void ui_present_all(void)
     uint16_t *t = (uint16_t *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     uint16_t *b = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
 
-    render_screen(&top_screen, top_image);
-    render_screen(&bot_screen, bot_image);
+    /* Caller can composite artwork after ui_render. */
 
     if (t)
         memcpy(t, top_image, sizeof top_image);

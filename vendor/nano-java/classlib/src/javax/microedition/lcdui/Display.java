@@ -297,6 +297,12 @@ public class Display {
                 continue;
             }
             switch (type) {
+            case Events.REFRESH:
+                // A platform overlay closed while the MIDlet was idle.
+                synchronized (LOCK) {
+                    nanojava.Screen.present(screen);
+                }
+                break;
             case Events.KEY_DOWN:
                 keyHeld = true;
                 heldKey = ev[0];

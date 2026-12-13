@@ -6,10 +6,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 
-/*
- * There is no networking. The only protocol is "resource:" (or a plain
- * path), which reads files packaged in the jar.
- */
+/* Local files and resources packaged in the jar. */
 public class Connector {
     public static final int READ = 1;
     public static final int WRITE = 2;
@@ -32,6 +29,16 @@ public class Connector {
         }
         if (mode != READ && mode != WRITE && mode != READ_WRITE) {
             throw new IllegalArgumentException("invalid mode");
+        }
+        if (name.startsWith("file://")) {
+            return new javax.microedition.io.file.LocalFile(name, mode);
+        }
+        if (name.startsWith("btspp://") || name.startsWith("sms://")) {
+            if (!nanojava.Lan.enabled())
+                throw new ConnectionNotFoundException("Enable a Wi-Fi room in game settings");
+            if (name.startsWith("sms://"))
+                return new javax.wireless.messaging.LanMessages(name, mode);
+            return javax.bluetooth.SerialLink.open(name.substring(8));
         }
         String path;
         if (name.startsWith("resource://")) {

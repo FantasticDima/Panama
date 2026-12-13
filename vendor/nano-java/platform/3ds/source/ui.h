@@ -21,22 +21,20 @@
 #define UI_TOP    0
 #define UI_BOTTOM 1
 
-/* Palette, RGB565. Navy panels, grey frames and one yellow accent: the
- * colour scheme of a late-80s DOS program, and it keeps the eye on the
- * text instead of the chrome. */
+/* Ink, mint and amber, in RGB565. */
 #define UI_RGB(r, g, b) \
     ((uint16_t)((((r) & 0xf8) << 8) | (((g) & 0xfc) << 3) | ((b) >> 3)))
 
-#define UI_BG       UI_RGB(0, 0, 0)
-#define UI_PANEL    UI_RGB(0, 0, 128)
-#define UI_PANEL_LO UI_RGB(0, 0, 64)
-#define UI_FRAME    UI_RGB(168, 168, 168)
-#define UI_TEXT     UI_RGB(192, 192, 192)
-#define UI_DIM      UI_RGB(144, 144, 152)
+#define UI_BG       UI_RGB(8, 15, 26)
+#define UI_PANEL    UI_RGB(19, 32, 49)
+#define UI_PANEL_LO UI_RGB(30, 48, 69)
+#define UI_FRAME    UI_RGB(76, 115, 137)
+#define UI_TEXT     UI_RGB(218, 234, 245)
+#define UI_DIM      UI_RGB(147, 177, 199)
 #define UI_WHITE    UI_RGB(255, 255, 255)
-#define UI_ACCENT   UI_RGB(255, 255, 85)
-#define UI_SEL_BG   UI_RGB(192, 192, 192)
-#define UI_SEL_FG   UI_RGB(0, 0, 0)
+#define UI_ACCENT   UI_RGB(255, 194, 98)
+#define UI_SEL_BG   UI_RGB(91, 226, 199)
+#define UI_SEL_FG   UI_RGB(8, 30, 41)
 
 /* Glyphs from the CP437 half of the console font. */
 enum {

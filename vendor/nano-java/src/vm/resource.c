@@ -70,6 +70,10 @@ void res_set_jad(const uint8_t *data, uint32_t len)
 {
     free(jad_data);
     jad_data = malloc(len + 1);
+    if (!jad_data) {
+        jad_len = 0;
+        return;
+    }
     memcpy(jad_data, data, len);
     jad_len = len;
 }

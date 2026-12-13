@@ -22,7 +22,7 @@ void pal_console_write(const char *s, int len);
 /* Input events, already translated to MIDP key codes by the platform. */
 enum {
     EV_NONE, EV_KEY_DOWN, EV_KEY_UP, EV_POINTER_DOWN, EV_POINTER_UP,
-    EV_POINTER_DRAG, EV_QUIT
+    EV_POINTER_DRAG, EV_QUIT, EV_REFRESH
 };
 
 typedef struct NjEvent {

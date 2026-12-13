@@ -6,20 +6,43 @@
  */
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "classlib_bin.h"
 #include "ctr_platform.h"
+#include "snapshot.h"
 #include "../../../src/midp/midp.h"
+#include "../../../src/midp/lan.h"
 #include "../../../src/util/zip.h"
 #include "../../../src/vm/vm.h"
+
+static int capture(Thread *t, Slot *args, Slot *ret)
+{
+    Array *data = vm_new_prim_array(t, 'B', SNAPSHOT_SIZE);
+    if (data && ctr_snapshot(ARRAY_DATA(data, uint8_t)))
+        ret->ref = (Object *)data;
+    return NATIVE_OK;
+}
+
+static int read_axis(Thread *t, Slot *args, Slot *ret)
+{
+    ret->i = ctr_axis(args[0].i);
+    return NATIVE_OK;
+}
+
+static const NativeEntry platform_natives[] = {
+    {"javax/microedition/media/CameraPlayer", "capture", "()[B", capture},
+    {"nanojava/Analog", "read", "(I)I", read_axis},
+    {NULL, NULL, NULL, NULL}
+};
 
 void ctr_stop_vm(void)
 {
     vm.exit_requested = true;
 }
 
-int ctr_run_vm(const char *jar, const char *midlet, const CtrSettings *s,
+int ctr_run_vm(const char *jar, const char *jad, const char *midlet, const CtrSettings *s,
                size_t heap, void *stack_base, bool *failed)
 {
     *failed = false;
@@ -36,6 +59,8 @@ int ctr_run_vm(const char *jar, const char *midlet, const CtrSettings *s,
         return 1;
     }
     midp_init();
+    native_register(platform_natives);
+    lan_start(s->room);
 
     const char *err = NULL;
     Zip *sys = zip_open_mem(classlib_bin, classlib_bin_size);
@@ -51,6 +76,11 @@ int ctr_run_vm(const char *jar, const char *midlet, const CtrSettings *s,
     }
 
     if (!err) {
+        char *data = ctr_read_jad(jad);
+        if (data) {
+            res_set_jad((const uint8_t *)data, strlen(data));
+            free(data);
+        }
         ctr_session_start(s, jar);
         pal_console_write("[j2me-3ds] start ", 17);
         pal_console_write(jar, (int)strlen(jar));
@@ -66,6 +96,7 @@ int ctr_run_vm(const char *jar, const char *midlet, const CtrSettings *s,
         pal_console_write(err, (int)strlen(err));
         pal_console_write("\n", 1);
         ctr_session_end();
+        lan_stop();
         vm_shutdown();
         midp_shutdown();
         *failed = true;
@@ -75,6 +106,7 @@ int ctr_run_vm(const char *jar, const char *midlet, const CtrSettings *s,
     vm_poll_hook = midp_poll;
     int code = vm_run();
     *failed = vm.uncaught || code != 0;
+    lan_stop();
 
     vm_shutdown();
     midp_shutdown();

@@ -16,6 +16,8 @@ public final class Manager {
     }
 
     public static String[] getSupportedContentTypes(String protocol) {
+        if ("capture".equals(protocol) && cameraAvailable())
+            return new String[] {"video/raw"};
         if (protocol == null) {
             return copy(CONTENT_TYPES);
         }
@@ -26,11 +28,19 @@ public final class Manager {
     }
 
     public static String[] getSupportedProtocols(String contentType) {
+        if (cameraAvailable()) {
+            if (contentType == null) return new String[] {"device", "capture"};
+            if ("video/raw".equals(contentType)) return new String[] {"capture"};
+        }
         if (contentType == null || contentType.equals(MediaInfo.TONE)
                 || contentType.equals(MediaInfo.MIDI)) {
             return new String[] {"device"};
         }
         return new String[0];
+    }
+
+    private static boolean cameraAvailable() {
+        return "true".equals(System.getProperty("supports.video.capture"));
     }
 
     private static String[] copy(String[] a) {
@@ -42,6 +52,10 @@ public final class Manager {
     public static Player createPlayer(String locator) throws IOException, MediaException {
         if (locator == null) {
             throw new IllegalArgumentException();
+        }
+        if (cameraAvailable() && (locator.equals("capture://video") ||
+                locator.equals("capture://image") || locator.startsWith("capture://video?"))) {
+            return new CameraPlayer();
         }
         if (locator.equals(TONE_DEVICE_LOCATOR)) {
             return new PlayerImpl(null, MediaInfo.TONE);

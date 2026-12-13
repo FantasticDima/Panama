@@ -201,7 +201,8 @@ class PlayerImpl implements Player {
             nanojava.Audio.start(handle, mediaTime);
         }
         post(PlayerListener.STARTED, new Long(mediaTime));
-        Dispatcher.activate(this, startedAt + (length() - mediaTime + 999) / 1000);
+        if (!(this instanceof CameraPlayer))
+            Dispatcher.activate(this, startedAt + (length() - mediaTime + 999) / 1000);
     }
 
     public synchronized void stop() throws MediaException {
@@ -254,6 +255,7 @@ class PlayerImpl implements Player {
 
     public synchronized long setMediaTime(long now) throws MediaException {
         checkRealized();
+        if (this instanceof CameraPlayer) throw new MediaException("Camera cannot seek");
         if (now < 0) {
             now = 0;
         }

@@ -17,11 +17,11 @@ public final class AppProperties {
             props = new Hashtable();
             byte[] manifest = Resources.read("META-INF/MANIFEST.MF");
             if (manifest != null) {
-                parse(manifest, true);
+                parse(manifest);
             }
             byte[] jad = jad();
             if (jad != null) {
-                parse(jad, false);
+                parse(jad);
             }
         }
         return (String) props.get(key);
@@ -32,7 +32,7 @@ public final class AppProperties {
 
     /* Parses "Key: value" lines; manifest lines may continue on the next
      * line when it starts with a space. JAD files are often UTF-8. */
-    private static void parse(byte[] data, boolean manifest) {
+    private static void parse(byte[] data) {
         String text;
         try {
             text = new String(data, "UTF-8");
@@ -44,16 +44,14 @@ public final class AppProperties {
         int pos = 0;
         int n = text.length();
         while (pos <= n) {
-            int end = text.indexOf('\n', pos);
-            if (end < 0) {
-                end = n;
-            }
+            int end = pos;
+            while (end < n && text.charAt(end) != '\n' && text.charAt(end) != '\r')
+                end++;
             String line = text.substring(pos, end);
-            if (line.endsWith("\r")) {
-                line = line.substring(0, line.length() - 1);
-            }
             pos = end + 1;
-            if (manifest && line.startsWith(" ") && key != null) {
+            if (pos < n && text.charAt(end) == '\r' && text.charAt(pos) == '\n')
+                pos++;
+            if (line.startsWith(" ") && key != null) {
                 value.append(line.substring(1));
                 continue;
             }

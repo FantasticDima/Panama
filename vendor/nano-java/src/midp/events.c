@@ -4,6 +4,7 @@
  */
 #include "midp.h"
 #include "../vm/vm.h"
+#include "lan.h"
 
 #define QUEUE_SIZE 64
 
@@ -32,6 +33,9 @@ static bool queue_get(NjEvent *ev)
 
 void midp_poll(void)
 {
+#if defined(NJ_3DS) || defined(NJ_LAN_TEST)
+    lan_poll();
+#endif
     NjEvent ev;
     bool    any = false;
     while (pal_poll_event(&ev)) {
