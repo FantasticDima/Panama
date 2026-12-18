@@ -541,7 +541,13 @@ NJ_HOT void interp_run(Thread *t, int budget)
         case 0x26: case 0x27: case 0x28: case 0x29: {
             int n = *pc - 0x26; sp[0] = lv[n]; sp[1] = lv[n + 1]; sp += 2; pc++; break;
         }
-        case 0x2a: case 0x2b: case 0x2c: case 0x2d: *sp++ = lv[*pc - 0x2a]; pc++; break;
+        case 0x2a: case 0x2b: case 0x2c: case 0x2d:
+            *sp++ = lv[*pc - 0x2a];
+            pc++;
+#ifndef NJ_OPSTATS
+            if (*pc == 0xb4) goto getfield;
+#endif
+            break;
 
         case 0x2e: ALOAD(jint, PUSH_I); break;                      /* iaload */
         case 0x2f: ALOAD(jlong, PUSH_L); break;                     /* laload */
@@ -814,6 +820,9 @@ NJ_HOT void interp_run(Thread *t, int budget)
         }
         case 0xb4: {                                                /* getfield */
             Field *fl;
+#ifndef NJ_OPSTATS
+        getfield:
+#endif
             RESOLVE(fl, field, resolve_field);
             Object *o = sp[-1].ref;
             NULL_CHECK(o);
@@ -903,8 +912,10 @@ NJ_HOT void interp_run(Thread *t, int budget)
                 }
                 if (r == NATIVE_OK) {
                     sp = args;
-                    for (int i = 0; i < tm->ret_slots; i++)
-                        *sp++ = ret[i];
+                    if (tm->ret_slots) {
+                        *sp++ = ret[0];
+                        if (tm->ret_slots == 2) *sp++ = ret[1];
+                    }
                     pc += skip;
                     break;
                 }
