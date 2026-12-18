@@ -13,11 +13,8 @@ public class Group extends Node {
     public void removeChild(Node n){if(children.removeElement(n))n.parent=null;}
     public int getChildCount(){return children.size();}
     public Node getChild(int i){return (Node)children.elementAt(i);}
-    public Object3D find(int id){
-        if(id==getUserID())return this;
-        for(int i=0;i<getChildCount();i++){
-            Object3D n=getChild(i).find(id);if(n!=null)return n;
-        }
-        return null;
+    public int getReferences(Object3D[] refs){
+        if(refs!=null)children.copyInto(refs);
+        return children.size();
     }
 }

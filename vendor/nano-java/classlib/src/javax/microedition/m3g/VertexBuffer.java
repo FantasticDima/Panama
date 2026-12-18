@@ -36,4 +36,10 @@ public class VertexBuffer extends Object3D {
     public VertexArray getNormals(){return normals;}
     public void setDefaultColor(int c){color=c;}
     public int getDefaultColor(){return color;}
+    public int getReferences(Object3D[] refs){
+        int n=reference(refs,0,pos);
+        n=reference(refs,n,normals);
+        n=reference(refs,n,colors);
+        return reference(refs,n,uv);
+    }
 }

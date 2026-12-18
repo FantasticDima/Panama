@@ -2,7 +2,7 @@ package javax.microedition.m3g;
 
 public class VertexArray extends Object3D {
     final int count,size,type;
-    private final short[] data;
+    final short[] data;
     public VertexArray(int n,int components,int bytes){
         if(n<1||n>65535||components<2||components>4||(bytes!=1&&bytes!=2))
             throw new IllegalArgumentException();

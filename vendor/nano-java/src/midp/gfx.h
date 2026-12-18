@@ -55,8 +55,13 @@ enum {
 };
 
 void gfx_fill_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16_t color);
+#define MESH_STRIDE 10
+void gfx_vertices(float *out, const int32_t *style, const float *mvp, const float *model,
+                  const float *normal, const float *tex, const float *lights,
+                  const int16_t *xyz, const int16_t *colors, const int16_t *uv, const int16_t *normals);
 void gfx_mesh(Surface *s, const Clip *clip, const int *view, const float *vertices,
-              const int32_t *indices, int count, uint16_t *depth, const uint32_t *tex);
+              const int32_t *indices, int count, uint16_t *depth, const uint32_t *tex,
+              const float *effects);
 void gfx_line(Surface *s, const Clip *c, int x1, int y1, int x2, int y2, uint16_t color, bool dotted);
 void gfx_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16_t color, bool dotted);
 void gfx_fill_triangle(Surface *s, const Clip *c, int x1, int y1, int x2, int y2,

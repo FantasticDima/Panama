@@ -21,4 +21,12 @@ public class Mesh extends Node {
     public IndexBuffer getIndexBuffer(int i){return parts[i];}
     public Appearance getAppearance(int i){return styles[i];}
     public void setAppearance(int i,Appearance a){styles[i]=a;}
+    public int getReferences(Object3D[] refs){
+        int n=reference(refs,0,vertices);
+        for(int i=0;i<parts.length;i++){
+            n=reference(refs,n,parts[i]);
+            n=reference(refs,n,styles[i]);
+        }
+        return n;
+    }
 }

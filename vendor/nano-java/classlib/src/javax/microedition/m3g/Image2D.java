@@ -20,6 +20,20 @@ public class Image2D extends Object3D {
     public Image2D(int fmt,int w,int h,byte[] data){
         this(fmt,w,h);set(0,0,w,h,data);mutable=false;
     }
+    public Image2D(int fmt,int w,int h,byte[] indices,byte[] palette){
+        this(fmt,w,h);
+        int stride=fmt==RGBA?4:fmt==RGB?3:fmt==LUMINANCE_ALPHA?2:1;
+        int n=palette.length/stride;
+        if(n<1||n>256||n*stride!=palette.length||indices.length<w*h)
+            throw new IllegalArgumentException();
+        Image2D colors=new Image2D(fmt,n,1,palette);
+        for(int i=0;i<w*h;i++){
+            int index=indices[i]&255;
+            if(index>=n)throw new IllegalArgumentException();
+            pixels[i]=colors.pixels[index];
+        }
+        mutable=false;
+    }
     public void set(int x,int y,int w,int h,byte[] data){
         if(!mutable)throw new IllegalStateException();
         if(x<0||y<0||w<1||h<1||x>width-w||y>height-h)throw new IllegalArgumentException();

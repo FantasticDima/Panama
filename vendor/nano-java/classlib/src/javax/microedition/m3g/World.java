@@ -7,4 +7,8 @@ public class World extends Group {
     public Camera getActiveCamera(){return camera;}
     public void setBackground(Background b){background=b;}
     public Background getBackground(){return background;}
+    public int getReferences(Object3D[] refs){
+        int n=super.getReferences(refs);
+        return reference(refs,reference(refs,n,camera),background);
+    }
 }

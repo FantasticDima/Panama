@@ -10,6 +10,7 @@
 #include "gfx.h"
 #include "../vm/vm.h"
 #include "../util/png.h"
+#include "../util/inflate.h"
 #ifdef NJ_3DS
 #include "../../platform/3ds/source/ctr_platform.h"
 #endif
@@ -603,18 +604,78 @@ static int Screen_softLabels(Thread *t, Slot *args, Slot *ret)
     return NATIVE_OK;
 }
 
+static uint32_t adler32_bytes(const uint8_t *p, int length)
+{
+    uint32_t a=1, b=0;
+    while (length>0) {
+        int n=length>4096 ? 4096 : length;
+        length-=n;
+        while (n--) { a+=*p++; b+=a; }
+        a%=65521;
+        b%=65521;
+    }
+    return (b<<16)|a;
+}
+
+static int M3G_section(Thread *t, Slot *args, Slot *ret)
+{
+    Object *file=args[0].ref, *output=args[3].ref;
+    int start=A(1), length=A(2);
+    ret->i=0;
+    if (!file || start<0 || length<13 || start>ARRAY_LEN(file)-length) return NATIVE_OK;
+    const uint8_t *p=ARRAY_DATA(file,uint8_t)+start, *sum=p+length-4;
+    uint32_t expected=sum[0] | (sum[1]<<8) | (sum[2]<<16) | ((uint32_t)sum[3]<<24);
+    if (adler32_bytes(p,length-4)!=expected) return NATIVE_OK;
+    if (output) {
+        if (length<19 || output==file) return NATIVE_OK;
+        int n=ARRAY_LEN(output);
+        uint8_t *dest=ARRAY_DATA(output,uint8_t);
+        if (nj_zlib_inflate(dest,n,p+9,length-17)!=n) return NATIVE_OK;
+        uint32_t zsum=((uint32_t)sum[-4]<<24) | (sum[-3]<<16) | (sum[-2]<<8) | sum[-1];
+        if (adler32_bytes(dest,n)!=zsum) return NATIVE_OK;
+    }
+    ret->i=1;
+    return NATIVE_OK;
+}
+
+static int M3G_transform(Thread *t, Slot *args, Slot *ret)
+{
+    for (int i=0;i<8;i++) if (!args[i].ref) goto invalid;
+    if (ARRAY_LEN(args[1].ref)<10) goto invalid;
+    const int32_t *style=ARRAY_DATA(args[1].ref,int32_t);
+    int n=style[9], color=style[1], uv=style[2];
+    if (n<1 || n>65535 || (color && color!=3 && color!=4) || (uv && uv!=2 && uv!=3) ||
+        style[3]<-1 || style[3]>8 || ARRAY_LEN(args[0].ref)<n*MESH_STRIDE ||
+        ARRAY_LEN(args[6].ref)<16*style[3] || ARRAY_LEN(args[7].ref)<3*n) goto invalid;
+    for (int i=2;i<=5;i++) if (ARRAY_LEN(args[i].ref)<16) goto invalid;
+    Object *c=args[8].ref, *u=args[9].ref, *a=args[10].ref;
+    if ((color && (!c || ARRAY_LEN(c)<n*color)) || (uv && (!u || ARRAY_LEN(u)<n*uv)) ||
+        (a && ARRAY_LEN(a)<3*n)) goto invalid;
+    gfx_vertices(ARRAY_DATA(args[0].ref,float),style,ARRAY_DATA(args[2].ref,float),
+                 ARRAY_DATA(args[3].ref,float),ARRAY_DATA(args[4].ref,float),
+                 ARRAY_DATA(args[5].ref,float),ARRAY_DATA(args[6].ref,float),
+                 ARRAY_DATA(args[7].ref,int16_t),color ? ARRAY_DATA(c,int16_t) : NULL,
+                 uv ? ARRAY_DATA(u,int16_t) : NULL,a ? ARRAY_DATA(a,int16_t) : NULL);
+    return NATIVE_OK;
+invalid:
+    vm_throw_new(t,"java/lang/IllegalArgumentException","invalid vertex data");
+    return NATIVE_OK;
+}
+
 static int M3G_raster(Thread *t, Slot *args, Slot *ret)
 {
     Object *vp=args[1].ref, *v=args[2].ref, *ib=args[3].ref;
     Object *depth=args[4].ref, *tex=args[5].ref;
     if (!args[0].ref || !vp || !v || !ib) { NPE(t); return NATIVE_OK; }
     G_BEGIN();
-    int view[7];
-    if (ARRAY_LEN(vp) < 7 || ARRAY_LEN(ib)%3) goto invalid;
+    int view[15];
+    if (ARRAY_LEN(vp) < 15 || ARRAY_LEN(ib)%3 || !args[6].ref || ARRAY_LEN(args[6].ref)<9)
+        goto invalid;
     memcpy(view, ARRAY_DATA(vp,int32_t), sizeof view);
     view[0] += (unsigned)x.tx;
     view[1] += (unsigned)x.ty;
     if (view[2]<1 || view[2]>640 || view[3]<1 || view[3]>640 ||
+        (unsigned)view[11]>65534 || (unsigned)view[12]>65534 ||
         (depth && ARRAY_LEN(depth)<view[2]*view[3]) ||
         (tex && (view[4]<1 || view[4]>1024 || view[5]<1 || view[5]>1024 ||
                  ARRAY_LEN(tex)<view[4]*view[5]))) goto invalid;
@@ -622,9 +683,10 @@ static int M3G_raster(Thread *t, Slot *args, Slot *ret)
         return NATIVE_OK;
     int32_t *idx=ARRAY_DATA(ib,int32_t);
     for (int i=0;i<ARRAY_LEN(ib);i++)
-        if ((unsigned)idx[i]>=(unsigned)ARRAY_LEN(v)/9) goto invalid;
+        if ((unsigned)idx[i]>=(unsigned)ARRAY_LEN(v)/MESH_STRIDE) goto invalid;
     gfx_mesh(&x.s,&x.c,view,ARRAY_DATA(v,float),idx,ARRAY_LEN(ib),
-             depth ? ARRAY_DATA(depth,uint16_t) : NULL,tex ? ARRAY_DATA(tex,uint32_t) : NULL);
+             depth ? ARRAY_DATA(depth,uint16_t) : NULL,tex ? ARRAY_DATA(tex,uint32_t) : NULL,
+             ARRAY_DATA(args[6].ref,float));
     return NATIVE_OK;
 invalid:
     vm_throw_new(t,"java/lang/IllegalArgumentException","invalid mesh");
@@ -636,7 +698,9 @@ invalid:
 #define FONT "javax/microedition/lcdui/Font"
 
 static const NativeEntry lcdui_natives[] = {
-    {"javax/microedition/m3g/Graphics3D", "raster", "(Ljavax/microedition/lcdui/Graphics;[I[F[I[S[I)V", M3G_raster},
+    {"javax/microedition/m3g/Loader", "section", "([BII[B)Z", M3G_section},
+    {"javax/microedition/m3g/Graphics3D", "transform", "([F[I[F[F[F[F[F[S[S[S[S)V", M3G_transform},
+    {"javax/microedition/m3g/Graphics3D", "raster", "(Ljavax/microedition/lcdui/Graphics;[I[F[I[S[I[F)V", M3G_raster},
     {G, "setColor", "(I)V", G_setColor},
     {G, "setClip", "(IIII)V", G_setClip},
     {G, "clipRect", "(IIII)V", G_clipRect},

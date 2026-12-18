@@ -4,6 +4,15 @@ public abstract class Node extends Transformable {
     Group parent;
     private boolean enabled=true;
     private int scope=-1;
+    private float alpha=1;
+    private boolean picking=true;
+    public void setPickingEnable(boolean value){picking=value;}
+    public boolean isPickingEnabled(){return picking;}
+    public void setAlphaFactor(float value){
+        if(value<0||value>1)throw new IllegalArgumentException();
+        alpha=value;
+    }
+    public float getAlphaFactor(){return alpha;}
     public Node getParent(){return parent;}
     public void setRenderingEnable(boolean b){enabled=b;}
     public boolean isRenderingEnabled(){return enabled;}
