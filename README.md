@@ -39,6 +39,13 @@ Lab** to see how the frame rate holds up.
 Select **Quick Run** for a 21-second test or **Full Suite** to compare scores.
 Use **5** on the Nokia or **A** on the 3DS to start.
 
+## Prism
+
+To try out 3D, put [Prism.jar](https://github.com/FantasticDima/Panama/releases/download/v1.6/Prism.jar)
+in `sdmc:/3ds/j2me/apps/`. It loads a compressed `.m3g` scene and draws a
+spinning checkerboard cube. Press **A** to stop or restart the spin.
+The frame counter runs either way.
+
 ## Using Panama
 
 The bottom screen lists games and publishers. The top screen shows the
@@ -122,10 +129,11 @@ If a game stops with a Java error, check `sdmc:/3ds/j2me/last-error.txt`.
 Panama keeps the last 16 KiB of console output for that launch. Copy the
 file before another failure replaces it.
 
-- **3D games:** experimental JSR-184 (M3G) support is built in. Panama can
-  draw meshes created in Java with vertex colors, depth testing and a single
-  texture. Loading `.m3g` files, lighting and animation aren't supported yet.
-  You don't need to turn on the 3D slider to use it.
+- **3D games:** Panama can now load static `.m3g` scenes packed inside a jar,
+  including compressed scenes. It supports cameras, vertex lighting, fog,
+  transparency and one texture per mesh part. The 3D slider is optional.
+  JSR-184 support is still experimental. Games that need animation tracks,
+  skinned meshes, external references or multiple textures can still fail.
 - **Files:** basic JSR-75 `FileConnection` operations use a virtual
   `file:///root/` volume backed by Panama's storage, separate from the SD
   card's actual root.

@@ -48,7 +48,7 @@ bool ctr_log_save(const char *reason)
 {
     FILE *file = fopen("sdmc:/3ds/j2me/last-error.txt", "wb");
     if (!file) return false;
-    bool ok = fprintf(file, "Panama 1.5\n%s\n%s\n", log_jar, reason) >= 0 &&
+    bool ok = fprintf(file, "Panama 1.6\n%s\n%s\n", log_jar, reason) >= 0 &&
               fwrite(log_buf, 1, log_len, file) == (size_t)log_len;
     return fclose(file) == 0 && ok;
 }
