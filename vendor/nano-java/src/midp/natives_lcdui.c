@@ -192,21 +192,39 @@ static int G_drawChars0(Thread *t, Slot *args, Slot *ret)
     return NATIVE_OK;
 }
 
-/* drawRegion0(Image src, int sx, int sy, int w, int h, int transform,
- *             int x, int y): destination top-left */
-static int G_drawRegion0(Thread *t, Slot *args, Slot *ret)
+/* Keep validation and anchor math in the same native call as the sprite blit. */
+static int draw_image(Thread *t, Slot *args, bool region)
 {
-    G_BEGIN();
+    if (!args[1].ref) { NPE(t); return NATIVE_OK; }
+    Ctx x;
+    bool visible = ctx_of(t, args[0].ref, &x);
+    if (t->exception) return NATIVE_OK;
     Surface src;
     image_surface(args[1].ref, &src);
-    int sx = A(2), sy = A(3), w = A(4), h = A(5);
-    if (sx < 0 || sy < 0 || w < 0 || h < 0 || sx + w > src.w || sy + h > src.h) {
-        vm_throw_new(t, "java/lang/IllegalArgumentException", "region exceeds image bounds");
+    int sx = region ? A(2) : 0, sy = region ? A(3) : 0;
+    int w = region ? A(4) : src.w, h = region ? A(5) : src.h;
+    int tr = region ? A(6) : 0, anchor = region ? A(9) : A(4);
+    int hor = anchor & 13, vert = anchor & 50;
+    if ((region && src.px == x.s.px) || (unsigned)tr > 7 ||
+        sx < 0 || sy < 0 || w < 0 || h < 0 || w > src.w - sx || h > src.h - sy ||
+        (anchor && ((anchor & ~63) || !hor || !vert || (hor & (hor-1)) || (vert & (vert-1))))) {
+        vm_throw_new(t, "java/lang/IllegalArgumentException", "invalid image region or anchor");
         return NATIVE_OK;
     }
-    gfx_blit(&x.s, &x.c, &src, sx, sy, w, h, A(6), A(7) + x.tx, A(8) + x.ty);
+    if (!visible || !w || !h) return NATIVE_OK;
+    int dw = tr >= 4 ? h : w, dh = tr >= 4 ? w : h;
+    int dx = (region ? A(7) : A(2)) + (unsigned)x.tx - (hor == 8 ? dw : hor == 1 ? dw/2 : 0);
+    int dy = (region ? A(8) : A(3)) + (unsigned)x.ty - (vert == 32 ? dh : vert == 2 ? dh/2 : 0);
+    if (dx >= x.c.x2 || dy >= x.c.y2 || dx <= -dw || dy <= -dh) return NATIVE_OK;
+    if (src.px == x.s.px)
+        gfx_blit(&x.s, &x.c, &x.s, sx, sy, w, h, tr, dx, dy);
+    else
+        gfx_blit(&x.s, &x.c, &src, sx, sy, w, h, tr, dx, dy);
     return NATIVE_OK;
 }
+
+static int G_drawImage(Thread *t, Slot *args, Slot *ret) { return draw_image(t, args, false); }
+static int G_drawRegion(Thread *t, Slot *args, Slot *ret) { return draw_image(t, args, true); }
 
 /* copyArea0(int sx, int sy, int w, int h, int dx, int dy): untranslated
  * absolute source, translated destination handled in Java. */
@@ -539,11 +557,40 @@ static int Screen_softLabels(Thread *t, Slot *args, Slot *ret)
     return NATIVE_OK;
 }
 
+static int M3G_raster(Thread *t, Slot *args, Slot *ret)
+{
+    Object *vp=args[1].ref, *v=args[2].ref, *ib=args[3].ref;
+    Object *depth=args[4].ref, *tex=args[5].ref;
+    if (!args[0].ref || !vp || !v || !ib) { NPE(t); return NATIVE_OK; }
+    G_BEGIN();
+    int view[7];
+    if (ARRAY_LEN(vp) < 7 || ARRAY_LEN(ib)%3) goto invalid;
+    memcpy(view, ARRAY_DATA(vp,int32_t), sizeof view);
+    view[0] += (unsigned)x.tx;
+    view[1] += (unsigned)x.ty;
+    if (view[2]<1 || view[2]>640 || view[3]<1 || view[3]>640 ||
+        (depth && ARRAY_LEN(depth)<view[2]*view[3]) ||
+        (tex && (view[4]<1 || view[4]>1024 || view[5]<1 || view[5]>1024 ||
+                 ARRAY_LEN(tex)<view[4]*view[5]))) goto invalid;
+    if (view[0]>=x.s.w || view[1]>=x.s.h || view[0]<=-view[2] || view[1]<=-view[3])
+        return NATIVE_OK;
+    int32_t *idx=ARRAY_DATA(ib,int32_t);
+    for (int i=0;i<ARRAY_LEN(ib);i++)
+        if ((unsigned)idx[i]>=(unsigned)ARRAY_LEN(v)/9) goto invalid;
+    gfx_mesh(&x.s,&x.c,view,ARRAY_DATA(v,float),idx,ARRAY_LEN(ib),
+             depth ? ARRAY_DATA(depth,uint16_t) : NULL,tex ? ARRAY_DATA(tex,uint32_t) : NULL);
+    return NATIVE_OK;
+invalid:
+    vm_throw_new(t,"java/lang/IllegalArgumentException","invalid mesh");
+    return NATIVE_OK;
+}
+
 #define G "javax/microedition/lcdui/Graphics"
 #define IMG "javax/microedition/lcdui/Image"
 #define FONT "javax/microedition/lcdui/Font"
 
 static const NativeEntry lcdui_natives[] = {
+    {"javax/microedition/m3g/Graphics3D", "raster", "(Ljavax/microedition/lcdui/Graphics;[I[F[I[S[I)V", M3G_raster},
     {G, "fillRect", NULL, G_fillRect},
     {G, "drawRect", NULL, G_drawRect},
     {G, "drawLine", NULL, G_drawLine},
@@ -554,7 +601,8 @@ static const NativeEntry lcdui_natives[] = {
     {G, "fillTriangle", NULL, G_fillTriangle},
     {G, "drawString0", NULL, G_drawString0},
     {G, "drawChars0", NULL, G_drawChars0},
-    {G, "drawRegion0", NULL, G_drawRegion0},
+    {G, "drawRegion", "(Ljavax/microedition/lcdui/Image;IIIIIIII)V", G_drawRegion},
+    {G, "drawImage", "(Ljavax/microedition/lcdui/Image;III)V", G_drawImage},
     {G, "copyArea0", NULL, G_copyArea0},
     {G, "drawRGB0", NULL, G_drawRGB0},
     {IMG, "decode", NULL, Image_decode},

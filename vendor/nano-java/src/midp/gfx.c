@@ -245,6 +245,11 @@ void gfx_blit(Surface *dst, const Clip *c, const Surface *src, int sx, int sy, i
      * copyArea overlap). */
     if (transform == TRANS_NONE && !src->alpha) {
         int n = x2 - x1;
+        if (n == dst->w && n == src->w) {
+            memmove(dst->px + y1 * n, src->px + (sy + y1 - dy) * n,
+                    (size_t)n * (y2 - y1) * 2);
+            return;
+        }
         if (src == dst && dy < sy) {
             for (int y = y1; y < y2; y++)
                 memmove(dst->px + y * dst->w + x1,
@@ -272,22 +277,22 @@ void gfx_blit(Surface *dst, const Clip *c, const Surface *src, int sx, int sy, i
         sx = sy = 0;
     }
 
+    int step = ux + vx * sstride;
+    const uint8_t *alpha = tmp ? NULL : src->alpha;
     for (int y = y1; y < y2; y++) {
         int ddx = x1 - dx, ddy = y - dy;
         int u = u0 + ux * ddx + uy * ddy;
         int v = v0 + vx * ddx + vy * ddy;
         uint16_t *out = dst->px + y * dst->w + x1;
-        for (int x = x1; x < x2; x++, u += ux, v += vx, out++) {
-            int si = (sy + v) * sstride + sx + u;
-            uint16_t p = spx[si];
-            if (src->alpha && !tmp) {
-                uint8_t a = src->alpha[si];
-                if (a == 255)
-                    *out = p;
-                else if (a)
-                    *out = gfx_blend(*out, p, a);
-            } else {
-                *out = p;
+        int si = (sy + v) * sstride + sx + u;
+        if (!alpha) {
+            for (int x = x1; x < x2; x++, si += step)
+                *out++ = spx[si];
+        } else {
+            for (int x = x1; x < x2; x++, si += step, out++) {
+                unsigned a = alpha[si];
+                if (a == 255) *out = spx[si];
+                else if (a) *out = gfx_blend(*out, spx[si], a);
             }
         }
     }

@@ -1,0 +1,11 @@
+MIDlet-Name: ForgeMark
+MIDlet-Vendor: FantasticDima
+MIDlet-Version: 1.0.0
+MIDlet-1: ForgeMark, /icon.png, ForgeMark
+MIDlet-Icon: /icon.png
+MicroEdition-Configuration: CLDC-1.1
+MicroEdition-Profile: MIDP-2.0
+Nokia-MIDlet-Original-Display-Size: 176,208
+Nokia-MIDlet-Target-Display-Size: 176,208
+MIDlet-Jar-URL: ForgeMark.jar
+MIDlet-Jar-Size: 90261

@@ -20,7 +20,7 @@ typedef struct CtrSettings {
     int  w, h;      /* canvas size requested by the game (default 240x320) */
     int  rotate;    /* -1 = auto (portrait canvases are turned), 0 = off, 1 = on */
     bool show_fps;
-    bool pointer, stereo;
+    bool pointer, stereo, sharp;
     int font_scale, image_scale;
     int room;
     int  volume;    /* 0-100, kept for the audio backend */

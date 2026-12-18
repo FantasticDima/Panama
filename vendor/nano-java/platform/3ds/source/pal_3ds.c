@@ -211,6 +211,8 @@ static int          out_w, out_h, ox, oy;
 static int         *src_x;   /* dest column -> canvas column (or row when turned) */
 static int         *src_y;   /* dest row    -> canvas row    (or column) */
 static bool         fps_on;
+static bool         bottom_dirty, shrink;
+static int          tap_x[TOP_W], tap_y[TOP_H];
 static int          fps_value;
 static const char  *session_jar;
 static int mirror_w, mirror_h, mirror_x, mirror_y;
@@ -248,7 +250,13 @@ void ctr_session_apply(const CtrSettings *s)
     int dest_h = rotate ? canvas_w : canvas_h;
 
     /* Largest rectangle with the canvas aspect ratio inside 400x240. */
-    if ((int64_t)dest_w * TOP_H > (int64_t)dest_h * TOP_W) {
+    shrink = s->sharp && (dest_w > TOP_W || dest_h > TOP_H);
+    if (s->sharp && !shrink) {
+        int scale = TOP_W / dest_w;
+        if (TOP_H / dest_h < scale) scale = TOP_H / dest_h;
+        out_w = dest_w * scale;
+        out_h = dest_h * scale;
+    } else if ((int64_t)dest_w * TOP_H > (int64_t)dest_h * TOP_W) {
         out_w = TOP_W;
         out_h = dest_h * TOP_W / dest_w;
     } else {
@@ -279,10 +287,14 @@ void ctr_session_apply(const CtrSettings *s)
         return;
     }
 
-    for (int dx = 0; dx < out_w; dx++)
-        src_x[dx] = dx * dest_w / out_w;
-    for (int dy = 0; dy < out_h; dy++)
-        src_y[dy] = dy * dest_h / out_h;
+    for (int dx = 0; dx < out_w; dx++) {
+        src_x[dx] = (4 * dx + (shrink ? 1 : 2)) * dest_w / (4 * out_w);
+        tap_x[dx] = (4 * dx + 3) * dest_w / (4 * out_w);
+    }
+    for (int dy = 0; dy < out_h; dy++) {
+        src_y[dy] = (4 * dy + (shrink ? 1 : 2)) * dest_h / (4 * out_h);
+        tap_y[dy] = (4 * dy + 3) * dest_h / (4 * out_h);
+    }
 
     clear_top();
 }
@@ -319,6 +331,14 @@ void pal_screen_size(int *w, int *h)
 static void keypad_draw(void);
 static void draw_status(UiScreen *s, int row);
 
+/* Average four RGB555 samples without carrying across channels. */
+static inline uint16_t box4(unsigned a, unsigned b, unsigned c, unsigned d)
+{
+    unsigned rb = (a & 0x7c1f) + (b & 0x7c1f) + (c & 0x7c1f) + (d & 0x7c1f);
+    unsigned green = (a & 992) + (b & 992) + (c & 992) + (d & 992);
+    return rgb_lut[(((rb + 0x802) >> 2) & 0x7c1f) | (((green + 64) >> 2) & 992)];
+}
+
 void pal_present(const uint16_t *px, int w, int h)
 {
     if (!session_active || out_w == 0 || w < 1 || h < 1)
@@ -343,10 +363,25 @@ void pal_present(const uint16_t *px, int w, int h)
     if (!fb)
         return;
 
-    for (int i = 0; i < FB_PIXELS; i++)
-        fb[i] = 0;
-
-    if (!rotate) {
+    /* Clear only letterbox bars. The active area is overwritten below. */
+    memset(fb, 0, ox * TOP_H * sizeof *fb);
+    memset(fb + (ox + out_w) * TOP_H, 0, (TOP_W - ox - out_w) * TOP_H * sizeof *fb);
+    if (out_h != TOP_H) for (int x = ox; x < ox + out_w; x++) {
+        memset(fb + x * TOP_H, 0, (TOP_H - out_h - oy) * sizeof *fb);
+        memset(fb + (x + 1) * TOP_H - oy, 0, oy * sizeof *fb);
+    }
+    if (shrink) {
+        int step = rotate ? 1 : w;
+        for (int x = 0; x < out_w; x++) {
+            const uint16_t *a = px + (rotate ? (h - 1 - src_x[x]) * w : src_x[x]);
+            const uint16_t *b = px + (rotate ? (h - 1 - tap_x[x]) * w : tap_x[x]);
+            uint16_t *dst = fb + (ox + x + 1) * TOP_H - oy - 1;
+            for (int y = 0; y < out_h; y++) {
+                int j = src_y[y] * step, k = tap_y[y] * step;
+                dst[-y] = box4(a[j], b[j], a[k], b[k]);
+            }
+        }
+    } else if (!rotate) {
         for (int dy = 0; dy < out_h; dy++) {
             const uint16_t *src = px + src_y[dy] * w;
             int y = oy + dy;
@@ -358,13 +393,16 @@ void pal_present(const uint16_t *px, int w, int h)
         /* Turn the canvas 90 degrees clockwise so portrait screens fill the
          * height: dest (dx, dy) shows canvas (cx = dy, cy = canvas_h - 1 - dx).
          * The canvas is row-major, so its index is cy * canvas_w + cx. */
-        for (int dy = 0; dy < out_h; dy++) {
-            int cx = src_y[dy];
-            int y = oy + dy;
-            uint16_t *dst = fb + ox * TOP_H + (TOP_H - 1 - y);
-            for (int dx = 0; dx < out_w; dx++)
-                dst[dx * TOP_H] = rgb_lut[px[(canvas_h - 1 - src_x[dx]) * canvas_w +
-                                           cx] & 0x7fff];
+        for (int dx = 0; dx < out_w; dx++) {
+            const uint16_t *src = px + (h - 1 - src_x[dx]) * w;
+            uint16_t *dst = fb + (ox + dx + 1) * TOP_H - 1 - oy;
+            if (out_h == w) {
+                for (int dy = 0; dy < out_h; dy++)
+                    dst[-dy] = rgb_lut[src[dy] & 0x7fff];
+            } else {
+                for (int dy = 0; dy < out_h; dy++)
+                    dst[-dy] = rgb_lut[src[src_y[dy]] & 0x7fff];
+            }
         }
     }
 
@@ -389,10 +427,12 @@ void pal_present(const uint16_t *px, int w, int h)
     if (bfb && settings.pointer) {
         memset(bfb, 0, 320 * 240 * sizeof *bfb);
         if (fps_on || settings.room) {
-            UiScreen *s = ui_screen(UI_BOTTOM);
-            ui_clear(s);
-            draw_status(s, 0);
-            ui_render(UI_BOTTOM);
+            if (bottom_dirty) {
+                UiScreen *s = ui_screen(UI_BOTTOM);
+                ui_clear(s);
+                draw_status(s, 0);
+                ui_render(UI_BOTTOM);
+            }
             for (int x = 0; x < 320; x++)
                 memcpy(bfb + x * 240 + 232, ui_image(UI_BOTTOM) + x * 240 + 232,
                        8 * sizeof *bfb);
@@ -403,7 +443,7 @@ void pal_present(const uint16_t *px, int w, int h)
             for (int y = 0; y < mirror_h; y++)
                 dst[-y] = col[-(y * out_h / mirror_h)];
         }
-    } else if (bfb) {
+    } else if (bfb && bottom_dirty) {
         ui_render(UI_BOTTOM);
         memcpy(bfb, ui_image(UI_BOTTOM), ui_image_size(UI_BOTTOM));
     }
@@ -422,7 +462,10 @@ void pal_present(const uint16_t *px, int w, int h)
 
     gfxFlushBuffers();
     gfxScreenSwapBuffers(GFX_TOP, true);
-    gfxScreenSwapBuffers(GFX_BOTTOM, true);
+    if (bfb && (settings.pointer || bottom_dirty)) {
+        gfxScreenSwapBuffers(GFX_BOTTOM, true);
+        bottom_dirty = false;
+    }
     gspWaitForVBlank();
 }
 
@@ -483,6 +526,7 @@ static void keypad_draw(void)
 {
     if (!session_active)
         return;
+    bottom_dirty = true;
 
     UiScreen *s = ui_screen(UI_BOTTOM);
     ui_clear(s);
@@ -539,6 +583,9 @@ static void keypad_draw(void)
 
 void ctr_keypad_set_labels(const char *left, const char *right)
 {
+    if (!strncmp(soft_left, left ? left : "", sizeof soft_left - 1) &&
+        !strncmp(soft_right, right ? right : "", sizeof soft_right - 1))
+        return;
     snprintf(soft_left, sizeof soft_left, "%s", left ? left : "");
     snprintf(soft_right, sizeof soft_right, "%s", right ? right : "");
     keypad_draw();

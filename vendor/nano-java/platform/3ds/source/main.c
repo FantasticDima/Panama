@@ -19,7 +19,6 @@
 #include "../../../src/util/zip.h"
 #include "../../../src/util/png.h"
 
-#define MAX_APPS 64
 #define MAX_MIDLETS 8
 
 typedef struct AppEntry {
@@ -34,8 +33,35 @@ typedef struct AppEntry {
     int  hint_w, hint_h;      /* Nokia display-size hints */
 } AppEntry;
 
-static AppEntry apps[MAX_APPS];
-static int      app_count;
+static AppEntry **apps;
+static int app_count, capacity;
+static bool incomplete;
+
+static int by_file(const void *p, const void *q)
+{
+    const AppEntry *a = *(AppEntry *const *)p, *b = *(AppEntry *const *)q;
+    return strcasecmp(a->path, b->path);
+}
+
+static int by_title(const void *p, const void *q)
+{
+    const AppEntry *a = *(AppEntry *const *)p, *b = *(AppEntry *const *)q;
+    int cmp = strcasecmp(a->name, b->name);
+    return cmp ? cmp : by_file(p, q);
+}
+
+static AppEntry *find_jar(const char *file)
+{
+    int lo = 0, hi = app_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int c = strcasecmp(file, strrchr(apps[mid]->path, '/') + 1);
+        if (!c) return apps[mid];
+        if (c < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
 
 bool ctr_quit_session;
 
@@ -236,19 +262,16 @@ static void attach_jad(const char *name)
         *space = ' ';
         memmove(space + 1, space + 3, strlen(space + 3) + 1);
     }
-    int match = -1;
-    for (int i = 0; i < app_count; i++) {
-        const char *file = strrchr(apps[i].path, '/') + 1;
-        if (*url && !strcasecmp(file, url)) {
-            match = i;
-            break;
-        }
-        if (strlen(file) == strlen(name) && !strncasecmp(file, name, strlen(name) - 4))
-            match = i;
+    AppEntry *match = *url ? find_jar(url) : NULL;
+    if (!match) {
+        char fallback[280];
+        snprintf(fallback, sizeof fallback, "%s", name);
+        strcpy(fallback + strlen(fallback) - 4, ".jar");
+        match = find_jar(fallback);
     }
-    if (match >= 0 && !apps[match].jad[0]) {
-        strcpy(apps[match].jad, path);
-        parse_manifest(&apps[match], data, strlen(data));
+    if (match && !match->jad[0]) {
+        strcpy(match->jad, path);
+        parse_manifest(match, data, strlen(data));
     }
     free(data);
 }
@@ -276,26 +299,35 @@ static void base_name(const char *path, char *out, size_t cap)
 
 static void scan_apps(void)
 {
-    app_count = 0;
+    while (app_count) free(apps[--app_count]);
+    incomplete = false;
 
     DIR *d = opendir(CTR_APP_DIR);
     if (!d)
         return;
 
     struct dirent *e;
-    while ((e = readdir(d)) != NULL && app_count < MAX_APPS) {
+    while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.' || !is_jar(e->d_name))
             continue;
-        AppEntry *a = &apps[app_count];
-        memset(a, 0, sizeof *a);
+        if (app_count == capacity) {
+            int next = capacity ? capacity * 2 : 128;
+            AppEntry **grown = realloc(apps, next * sizeof *apps);
+            if (!grown) { incomplete = true; break; }
+            apps = grown;
+            capacity = next;
+        }
+        AppEntry *a = calloc(1, sizeof *a);
+        if (!a) { incomplete = true; break; }
         if (snprintf(a->path, sizeof a->path, "%s/%s", CTR_APP_DIR, e->d_name)
-            >= (int)sizeof a->path) continue;
+            >= (int)sizeof a->path) { free(a); incomplete = true; continue; }
         base_name(e->d_name, a->name, sizeof a->name);
         snprintf(a->vendor, sizeof a->vendor, "%s", "unknown");
         snprintf(a->version, sizeof a->version, "%s", "?");
         read_manifest(a);
-        app_count++;
+        apps[app_count++] = a;
     }
+    if (app_count > 1) qsort(apps, app_count, sizeof *apps, by_file);
     rewinddir(d);
     while ((e = readdir(d)) != NULL) {
         size_t n = strlen(e->d_name);
@@ -304,15 +336,7 @@ static void scan_apps(void)
     }
     closedir(d);
 
-    for (int i = 1; i < app_count; i++) {
-        AppEntry tmp = apps[i];
-        int j = i - 1;
-        while (j >= 0 && strcasecmp(apps[j].name, tmp.name) > 0) {
-            apps[j + 1] = apps[j];
-            j--;
-        }
-        apps[j + 1] = tmp;
-    }
+    if (app_count > 1) qsort(apps, app_count, sizeof *apps, by_title);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -489,7 +513,8 @@ static void draw_list(int cursor, int scroll)
         return;
     }
 
-    ui_text(s, 2, 3, UI_DIM, UI_PANEL, "Tap to select, tap again to play");
+    ui_text(s, 2, 3, incomplete ? UI_ACCENT : UI_DIM, UI_PANEL,
+            incomplete ? "Partial scan: memory or path limit" : "L/R: 10   Left/Right: 100   Tap: A");
 
     for (int i = 0; i < LIST_ROWS && scroll + i < app_count; i++) {
         int idx = scroll + i;
@@ -501,13 +526,13 @@ static void draw_list(int cursor, int scroll)
         ui_fill(s, 1, y, LIST_W, 2, ' ', fg, bg);
         ui_text(s, 2, y, sel ? UI_SEL_FG : UI_ACCENT, bg,
                 sel ? "\x10" : " ");
-        ui_textn(s, 4, y, 27, fg, bg, apps[idx].name);
-        if (strlen(apps[idx].name) > 27)
+        ui_textn(s, 4, y, 27, fg, bg, apps[idx]->name);
+        if (strlen(apps[idx]->name) > 27)
             ui_text(s, 4 + 24, y, fg, bg, "...");
         ui_text_right(s, 36, y, sel ? UI_SEL_FG : UI_DIM, bg,
-                      apps[idx].jad[0] ? "JAD" : "JAR");
-        if (strcmp(apps[idx].vendor, "unknown"))
-            ui_textn(s, 4, y + 1, 32, sel ? UI_PANEL_LO : UI_DIM, bg, apps[idx].vendor);
+                      apps[idx]->jad[0] ? "JAD" : "JAR");
+        if (strcmp(apps[idx]->vendor, "unknown"))
+            ui_textn(s, 4, y + 1, 32, sel ? UI_PANEL_LO : UI_DIM, bg, apps[idx]->vendor);
     }
 
     draw_scrollbar(s, scroll);
@@ -632,8 +657,8 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
     const int y = (u->h - h) / 2;
 
     static const char *labels[] = { "Screen size", "Rotation", "FPS counter",
-        "Touch screen", "3D depth", "Font size", "PNG size", "Volume", "Wi-Fi room" };
-    char values[9][20];
+        "Touch screen", "3D depth", "Font size", "PNG size", "Volume", "Wi-Fi room", "Scaling" };
+    char values[10][20];
 
     snprintf(values[0], sizeof values[0], "%d x %d", s->w, s->h);
     snprintf(values[1], sizeof values[1], "%s",
@@ -646,13 +671,14 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
     snprintf(values[7], sizeof values[7], "%d%%", s->volume);
     if (s->room) snprintf(values[8], sizeof values[8], "%02d", s->room);
     else strcpy(values[8], "off");
+    strcpy(values[9], s->sharp ? "sharp" : "fit");
 
     ui_texture(u, UI_RGB(56, 56, 72), UI_BG);
     ui_dialog(u, x, y, w, h, "SETTINGS");
     ui_textn(u, x + 2, y + 4, w - 4, UI_DIM, UI_PANEL, a->name);
 
-    for (int i = 0; i < 9; i++) {
-        int ry = y + 6 + i * 2;
+    for (int i = 0; i < 10; i++) {
+        int ry = y + 5 + i * 2;
         bool sel = i == cursor;
         uint16_t fg = sel ? UI_SEL_FG : UI_TEXT;
         uint16_t bg = sel ? UI_SEL_BG : UI_PANEL;
@@ -661,7 +687,7 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
         if (sel)
             ui_select_row(u, x + 1, ry, w - 2);
 
-        snprintf(value, sizeof value, "\x11 %s \x10", values[i]);
+        snprintf(value, sizeof value, "\x11 %.19s \x10", values[i]);
 
         ui_text(u, x + 2, ry, sel ? UI_SEL_FG : UI_ACCENT, bg,
                 sel ? "\x10" : " ");
@@ -669,9 +695,9 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
         ui_text_right(u, x + w - 3, ry, sel ? UI_SEL_FG : UI_WHITE, bg, value);
     }
 
-    ui_hline(u, x + 1, y + 23, w - 2, UI_H, UI_FRAME, UI_PANEL);
     ui_text(u, x + 2, y + 24, UI_DIM, UI_PANEL,
-            cursor == 8 ? "Match rooms on the same Wi-Fi." : "LEFT/RIGHT change a value.");
+            cursor == 8 ? "Match rooms on the same Wi-Fi." :
+            cursor == 9 ? "Sharp: whole pixels if possible" : "LEFT/RIGHT change a value.");
     ui_text(u, x + 2, y + 25, UI_DIM, UI_PANEL, "Y defaults   B save & back");
 }
 
@@ -707,7 +733,7 @@ static void edit_settings(AppEntry *a)
         }
         if ((k & KEY_UP) && cursor > 0)
             cursor--;
-        if ((k & KEY_DOWN) && cursor < 8)
+        if ((k & KEY_DOWN) && cursor < 9)
             cursor++;
 
         if (k & (KEY_LEFT | KEY_RIGHT)) {
@@ -737,8 +763,10 @@ static void edit_settings(AppEntry *a)
                 s.volume += dir * 10;
                 if (s.volume > 100) s.volume = 0;
                 if (s.volume < 0) s.volume = 100;
-            } else {
+            } else if (cursor == 8) {
                 s.room = (s.room + dir + 100) % 100;
+            } else {
+                s.sharp = !s.sharp;
             }
         }
     }
@@ -808,11 +836,11 @@ int main(int argc, char **argv)
     while (aptMainLoop()) {
         if (cursor != drawn_cursor || scroll != drawn_scroll ||
             app_count != drawn_count) {
-            draw_details(app_count ? &apps[cursor] : NULL);
+            draw_details(app_count ? apps[cursor] : NULL);
             draw_list(cursor, scroll);
             ui_render(UI_TOP);
             ui_render(UI_BOTTOM);
-            if (app_count) draw_icon(&apps[cursor]);
+            if (app_count) draw_icon(apps[cursor]);
             ui_present_all();
             drawn_cursor = cursor;
             drawn_scroll = scroll;
@@ -857,27 +885,31 @@ int main(int argc, char **argv)
             if (cursor < scroll)
                 scroll = cursor;
         }
-        if ((k & KEY_R) && cursor + 10 < app_count) {
-            cursor += 10;
+        if (k & (KEY_R | KEY_RIGHT)) {
+            cursor += (k & KEY_RIGHT) ? 100 : 10;
+            if (cursor >= app_count) cursor = app_count - 1;
             if (cursor >= scroll + LIST_ROWS)
                 scroll = cursor - (LIST_ROWS - 1);
         }
-        if ((k & KEY_L) && cursor >= 10) {
-            cursor -= 10;
+        if (k & (KEY_L | KEY_LEFT)) {
+            cursor -= (k & KEY_LEFT) ? 100 : 10;
+            if (cursor < 0) cursor = 0;
             if (cursor < scroll)
                 scroll = cursor;
         }
         if (k & KEY_X) {
-            edit_settings(&apps[cursor]);
+            edit_settings(apps[cursor]);
             drawn_cursor = -1;
             continue;
         }
         if (k & KEY_A) {
-            launch(&apps[cursor], &stack_base);
+            launch(apps[cursor], &stack_base);
             drawn_cursor = -1;   /* the game may have changed the settings */
         }
     }
 
+    while (app_count) free(apps[--app_count]);
+    free(apps);
     gfxExit();
     return 0;
 }

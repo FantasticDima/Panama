@@ -55,6 +55,8 @@ enum {
 };
 
 void gfx_fill_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16_t color);
+void gfx_mesh(Surface *s, const Clip *clip, const int *view, const float *vertices,
+              const int32_t *indices, int count, uint16_t *depth, const uint32_t *tex);
 void gfx_line(Surface *s, const Clip *c, int x1, int y1, int x2, int y2, uint16_t color, bool dotted);
 void gfx_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16_t color, bool dotted);
 void gfx_fill_triangle(Surface *s, const Clip *c, int x1, int y1, int x2, int y2,

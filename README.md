@@ -11,7 +11,8 @@ Java runtime in `vendor/nano-java` and accepts MIDlet `.jar` files.
 
 ## Install
 
-Choose one:
+Download the [latest release](https://github.com/FantasticDima/Panama/releases/latest)
+and choose one:
 
 - **Homebrew Launcher:** copy [Panama.3dsx](output/Panama.3dsx) and
   [Panama.smdh](output/Panama.smdh) to `sdmc:/3ds/`.
@@ -24,14 +25,30 @@ Panama matches the local filename in `MIDlet-Jar-URL` or the same base name
 (`Game.jad` and `Game.jar`). Descriptor properties override the manifest.
 Panama saves record stores under `sdmc:/3ds/j2me/rms/`.
 
+## ForgeMark
+
+How does your 3DS compare to a Nokia N70? [ForgeMark.jar](https://github.com/FantasticDima/Panama/releases/download/v1.4/ForgeMark.jar)
+is a standalone J2ME benchmark built for both. Run the same 18 graphics,
+CPU and memory tests on each, or leave the furry torus spinning in **Stress
+Lab** to see how the frame rate holds up.
+
+- **Panama:** drop `ForgeMark.jar` in `sdmc:/3ds/j2me/apps/` and press **START**.
+- **Nokia N70:** transfer the jar and [ForgeMark.jad](output/ForgeMark/ForgeMark.jad)
+  to the same folder and open the `.jad` to install.
+
+Select **Quick Run** for a 21-second test or **Full Suite** to compare scores.
+Use **5** on the Nokia or **A** on the 3DS to start.
+
 ## Using Panama
 
 The bottom screen lists games and publishers. The top screen shows the
 selected game's details, PNG icon when available, and MIDlets. Tap a game to
-select it and tap again to play. Or use the D-pad to select one; **A** runs
-it, **X** opens its settings, **START** scans the folder again, and **B**
-exits. **L** and **R** move through the list ten entries at a time. If a jar
-declares more than one MIDlet, Panama lets you choose which one to start.
+select it and tap again to play. If a jar contains more than one MIDlet,
+Panama lets you choose which one to start.
+
+The library no longer stops at 64 games. Use **Up/Down** to scroll, **L/R**
+to skip 10 games or **Left/Right** to skip 100. Press **A** to play, **X**
+for settings, **START** to rescan the folder and **B** to exit.
 
 In a game, use the D-pad, Circle Pad or C-stick for directions, **A** for
 fire, **START** and **B** for the left and right soft keys, **X** for `5`,
@@ -58,6 +75,7 @@ restore defaults, and **B** to save and go back. You can also edit
 width=240
 height=320
 rotate=auto
+sharp=1
 fps=0
 volume=80
 pointer=0
@@ -69,6 +87,9 @@ room=0
 
 - `width` and `height` set the phone resolution. `rotate=auto` turns portrait
   games clockwise; `on` and `off` force the choice. Directions follow rotation.
+- **Scaling** defaults to **Sharp** (`sharp=1`). It keeps pixels evenly sized
+  when the game fits and filters larger screens to keep small text readable.
+  If a game looks too small, try **Fit** (`sharp=0`).
 - `fps=1` shows the frame rate. `volume` ranges from 0 to 100.
 - `pointer=1` starts with the touch mirror instead of the keypad.
 - `stereo=1` lets the 3D slider move the entire flat canvas in depth on
@@ -93,6 +114,10 @@ that allows devices to communicate with each other.
 
 ## Compatibility
 
+- **3D games:** experimental JSR-184 (M3G) support is built in. Panama can
+  draw meshes created in Java with vertex colors, depth testing and a single
+  texture. Loading `.m3g` files, lighting and animation aren't supported yet.
+  You don't need to turn on the 3D slider to use it.
 - **Files:** basic JSR-75 `FileConnection` operations use a virtual
   `file:///root/` volume backed by Panama's storage, separate from the SD
   card's actual root.
@@ -130,6 +155,8 @@ The Nano Java host test suite can be run with:
 ```sh
 sh scripts/nj-host-test.sh  # runtime, file access and sample MIDlets
 sh scripts/test-lan.sh      # serial discovery, streams and messages on loopback
+python3 test/launcher_scan.py     # 1,200 jars, JAD matching and rescanning
+python3 test/launcher_scaling.py  # rotation and scaling
 ```
 
 ## Project layout

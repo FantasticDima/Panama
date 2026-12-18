@@ -273,35 +273,10 @@ public class Graphics {
                 && (v == TOP || v == BOTTOM || v == VCENTER);
     }
 
-    public void drawImage(Image img, int x, int y, int anchor) {
-        if (img == null) {
-            throw new NullPointerException();
-        }
-        if (!validImageAnchor(anchor)) {
-            throw new IllegalArgumentException();
-        }
-        drawRegion0(img, 0, 0, img.width, img.height, 0,
-                anchorX(x, img.width, anchor), anchorY(y, img.height, anchor));
-    }
+    public native void drawImage(Image img, int x, int y, int anchor);
 
-    public void drawRegion(Image src, int x_src, int y_src, int width, int height,
-                           int transform, int x_dest, int y_dest, int anchor) {
-        if (src == null) {
-            throw new NullPointerException();
-        }
-        if (src.pixels == target.pixels) {
-            throw new IllegalArgumentException("source and destination are the same image");
-        }
-        if (transform < 0 || transform > 7 || !validImageAnchor(anchor)) {
-            throw new IllegalArgumentException();
-        }
-        int dw = transform >= 4 ? height : width;
-        int dh = transform >= 4 ? width : height;
-        drawRegion0(src, x_src, y_src, width, height, transform,
-                anchorX(x_dest, dw, anchor), anchorY(y_dest, dh, anchor));
-    }
-
-    private native void drawRegion0(Image src, int sx, int sy, int w, int h, int transform, int x, int y);
+    public native void drawRegion(Image src, int x_src, int y_src, int width, int height,
+                                  int transform, int x_dest, int y_dest, int anchor);
 
     public void copyArea(int x_src, int y_src, int width, int height, int x_dest, int y_dest, int anchor) {
         /* MIDP forbids this on the display, but the display is an offscreen
