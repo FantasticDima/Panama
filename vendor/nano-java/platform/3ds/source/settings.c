@@ -15,6 +15,7 @@ void ctr_settings_defaults(CtrSettings *s)
     s->show_fps = false;
     s->pointer = s->stereo = false;
     s->sharp = true;
+    s->sync = false;
     s->font_scale = s->image_scale = 100;
     s->room = 0;
     s->volume = 80;
@@ -82,6 +83,8 @@ void ctr_settings_load(const char *jar, CtrSettings *s)
             s->stereo = atoi(val) != 0;
         else if (!strcasecmp(key, "sharp"))
             s->sharp = atoi(val) != 0;
+        else if (!strcasecmp(key, "sync"))
+            s->sync = atoi(val) != 0;
         else if (!strcasecmp(key, "font_scale"))
             s->font_scale = atoi(val);
         else if (!strcasecmp(key, "image_scale"))
@@ -124,5 +127,6 @@ void ctr_settings_save(const char *jar, const CtrSettings *s)
             s->pointer, s->stereo, s->font_scale, s->image_scale);
     fprintf(f, "room=%d\n", s->room);
     fprintf(f, "sharp=%d\n", s->sharp);
+    fprintf(f, "sync=%d\n", s->sync);
     fclose(f);
 }

@@ -20,7 +20,7 @@ typedef struct CtrSettings {
     int  w, h;      /* canvas size requested by the game (default 240x320) */
     int  rotate;    /* -1 = auto (portrait canvases are turned), 0 = off, 1 = on */
     bool show_fps;
-    bool pointer, stereo, sharp;
+    bool pointer, stereo, sharp, sync;
     int font_scale, image_scale;
     int room;
     int  volume;    /* 0-100, kept for the audio backend */
@@ -45,6 +45,8 @@ void ctr_console_init(void);
 /* Copies the last `lines` lines of the runtime log into dst (NUL
  * terminated) and returns the number of lines copied. */
 int ctr_log_tail_text(char *dst, size_t cap, int lines);
+void ctr_log_begin(const char *jar);
+bool ctr_log_save(const char *reason);
 
 /* Screen/audio lifetime of one MIDlet session. */
 void ctr_session_start(const CtrSettings *s, const char *jar);

@@ -599,6 +599,7 @@ static int run_midlet(const AppEntry *app, const char *midlet, const CtrSettings
                       void *stack_base)
 {
     ctr_quit_session = false;
+    ctr_log_begin(app->path);
 
     uint32_t free_mem = osGetMemRegionFree(MEMREGION_APPLICATION);
     size_t reserve = 12u << 20;
@@ -657,8 +658,9 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
     const int y = (u->h - h) / 2;
 
     static const char *labels[] = { "Screen size", "Rotation", "FPS counter",
-        "Touch screen", "3D depth", "Font size", "PNG size", "Volume", "Wi-Fi room", "Scaling" };
-    char values[10][20];
+        "Touch screen", "3D depth", "Font size", "PNG size", "Volume", "Wi-Fi room", "Scaling",
+        "Frame pacing" };
+    char values[11][20];
 
     snprintf(values[0], sizeof values[0], "%d x %d", s->w, s->h);
     snprintf(values[1], sizeof values[1], "%s",
@@ -672,12 +674,13 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
     if (s->room) snprintf(values[8], sizeof values[8], "%02d", s->room);
     else strcpy(values[8], "off");
     strcpy(values[9], s->sharp ? "sharp" : "fit");
+    strcpy(values[10], s->sync ? "classic" : "auto");
 
     ui_texture(u, UI_RGB(56, 56, 72), UI_BG);
     ui_dialog(u, x, y, w, h, "SETTINGS");
     ui_textn(u, x + 2, y + 4, w - 4, UI_DIM, UI_PANEL, a->name);
 
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 11; i++) {
         int ry = y + 5 + i * 2;
         bool sel = i == cursor;
         uint16_t fg = sel ? UI_SEL_FG : UI_TEXT;
@@ -695,10 +698,7 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
         ui_text_right(u, x + w - 3, ry, sel ? UI_SEL_FG : UI_WHITE, bg, value);
     }
 
-    ui_text(u, x + 2, y + 24, UI_DIM, UI_PANEL,
-            cursor == 8 ? "Match rooms on the same Wi-Fi." :
-            cursor == 9 ? "Sharp: whole pixels if possible" : "LEFT/RIGHT change a value.");
-    ui_text(u, x + 2, y + 25, UI_DIM, UI_PANEL, "Y defaults   B save & back");
+    ui_text(u, x + 2, y + 26, UI_DIM, UI_PANEL, "Y defaults   B save & back");
 }
 
 static void edit_settings(AppEntry *a)
@@ -733,7 +733,7 @@ static void edit_settings(AppEntry *a)
         }
         if ((k & KEY_UP) && cursor > 0)
             cursor--;
-        if ((k & KEY_DOWN) && cursor < 9)
+        if ((k & KEY_DOWN) && cursor < 10)
             cursor++;
 
         if (k & (KEY_LEFT | KEY_RIGHT)) {
@@ -765,8 +765,10 @@ static void edit_settings(AppEntry *a)
                 if (s.volume < 0) s.volume = 100;
             } else if (cursor == 8) {
                 s.room = (s.room + dir + 100) % 100;
-            } else {
+            } else if (cursor == 9) {
                 s.sharp = !s.sharp;
+            } else {
+                s.sync = !s.sync;
             }
         }
     }
@@ -801,7 +803,9 @@ static void launch(const AppEntry *a, void *stack_base)
         ctr_log_tail_text(log, sizeof log, 16);
 
         ui_panel(u, "STOPPED", "PANAMA");
-        ui_text(u, 2, 4, UI_ACCENT, UI_PANEL, "The MIDlet stopped.");
+        bool saved = ctr_log_save("MIDlet stopped");
+        ui_text(u, 2, 4, UI_ACCENT, UI_PANEL,
+                saved ? "Log: /3ds/j2me/last-error.txt" : "The MIDlet stopped.");
         ui_text_block(u, 2, 6, u->w - 4, 19, UI_TEXT, UI_PANEL, log);
         ui_panel_status(u, hint, 1);
         ui_present(UI_BOTTOM);

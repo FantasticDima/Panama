@@ -36,6 +36,22 @@
 
 static char log_buf[LOG_SIZE];
 static int  log_len;
+static char log_jar[320];
+
+void ctr_log_begin(const char *jar)
+{
+    log_len = 0;
+    snprintf(log_jar, sizeof log_jar, "%s", jar);
+}
+
+bool ctr_log_save(const char *reason)
+{
+    FILE *file = fopen("sdmc:/3ds/j2me/last-error.txt", "wb");
+    if (!file) return false;
+    bool ok = fprintf(file, "Panama 1.5\n%s\n%s\n", log_jar, reason) >= 0 &&
+              fwrite(log_buf, 1, log_len, file) == (size_t)log_len;
+    return fclose(file) == 0 && ok;
+}
 
 void pal_console_write(const char *s, int len)
 {
@@ -214,8 +230,11 @@ static bool         fps_on;
 static bool         bottom_dirty, shrink;
 static int          tap_x[TOP_W], tap_y[TOP_H];
 static int          fps_value;
+static int64_t      fps_start;
+static unsigned     fps_frames;
 static const char  *session_jar;
 static int mirror_w, mirror_h, mirror_x, mirror_y;
+static int mirror_col[320], mirror_row[TOP_H];
 static int axes[4];
 static int wifi_status;
 static void reset_input(void);
@@ -230,8 +249,17 @@ static void free_tables(void)
     src_x = src_y = NULL;
 }
 
+/* Let the game calculate its next frame while GSP presents the last one.
+ * The old front buffer isn't safe to write until the swap completes. */
+static void wait_for_swap(void)
+{
+    if (gspIsPresentPending(GSP_SCREEN_TOP)) gspWaitForVBlank0();
+    if (gspIsPresentPending(GSP_SCREEN_BOTTOM)) gspWaitForVBlank1();
+}
+
 static void clear_top(void)
 {
+    wait_for_swap();
     uint16_t *fb = (uint16_t *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     if (!fb)
         return;
@@ -244,6 +272,8 @@ void ctr_session_apply(const CtrSettings *s)
 {
     settings = *s;
     fps_on = s->show_fps;
+    fps_start = -1;
+    fps_value = fps_frames = 0;
     rotate = s->rotate < 0 ? (canvas_h > canvas_w) : s->rotate;
 
     int dest_w = rotate ? canvas_h : canvas_w;
@@ -277,6 +307,10 @@ void ctr_session_apply(const CtrSettings *s)
     if (!mirror_h) mirror_h = 1;
     mirror_x = (320 - mirror_w) / 2;
     mirror_y = (240 - mirror_h) / 2;
+    for (int x = 0; x < mirror_w; x++)
+        mirror_col[x] = (ox + x * out_w / mirror_w) * TOP_H + TOP_H - 1 - oy;
+    for (int y = 0; y < mirror_h; y++)
+        mirror_row[y] = y * out_h / mirror_h;
 
     free_tables();
     src_x = malloc(sizeof(int) * (size_t)out_w);
@@ -316,6 +350,7 @@ void ctr_session_start(const CtrSettings *s, const char *jar)
 void ctr_session_end(void)
 {
     session_active = false;
+    wait_for_swap();
     gfxSet3D(false);
     ctr_audio_silence();
     free_tables();
@@ -359,6 +394,7 @@ void pal_present(const uint16_t *px, int w, int h)
 
     ctr_audio_pump();
 
+    wait_for_swap();
     uint16_t *fb = (uint16_t *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     if (!fb)
         return;
@@ -407,14 +443,18 @@ void pal_present(const uint16_t *px, int w, int h)
     }
 
     if (fps_on) {
-        static uint64_t win_start;
-        static int      frames;
-        frames++;
         int64_t now = pal_time_ms();
-        if ((uint64_t)now - win_start >= 1000) {
-            fps_value = frames;
-            frames = 0;
-            win_start = (uint64_t)now;
+        if (fps_start < 0 || now < fps_start) {
+            fps_start = now;
+            fps_frames = 0;
+        } else {
+            fps_frames++;
+        }
+        if (now - fps_start >= 1000) {
+            int64_t elapsed = now - fps_start;
+            fps_value = (int)((fps_frames * 1000LL + elapsed / 2) / elapsed);
+            fps_frames = 0;
+            fps_start = now;
             keypad_draw();
         }
     }
@@ -438,10 +478,10 @@ void pal_present(const uint16_t *px, int w, int h)
                        8 * sizeof *bfb);
         }
         for (int x = 0; x < mirror_w; x++) {
-            const uint16_t *col = fb + (ox + x * out_w / mirror_w) * 240 + 239 - oy;
+            const uint16_t *col = fb + mirror_col[x];
             uint16_t *dst = bfb + (mirror_x + x) * 240 + 239 - mirror_y;
             for (int y = 0; y < mirror_h; y++)
-                dst[-y] = col[-(y * out_h / mirror_h)];
+                dst[-y] = col[-mirror_row[y]];
         }
     } else if (bfb && bottom_dirty) {
         ui_render(UI_BOTTOM);
@@ -457,16 +497,18 @@ void pal_present(const uint16_t *px, int w, int h)
             size_t gap = shift * TOP_H * sizeof *fb;
             memcpy(right, (char *)fb + gap, FB_PIXELS * sizeof *fb - gap);
             memset(right + (TOP_W - shift) * TOP_H, 0, gap);
+            GSPGPU_FlushDataCache(right, FB_PIXELS * sizeof *fb);
         }
     }
 
-    gfxFlushBuffers();
+    GSPGPU_FlushDataCache(fb, FB_PIXELS * sizeof *fb);
     gfxScreenSwapBuffers(GFX_TOP, true);
     if (bfb && (settings.pointer || bottom_dirty)) {
+        GSPGPU_FlushDataCache(bfb, 320 * 240 * sizeof *bfb);
         gfxScreenSwapBuffers(GFX_BOTTOM, true);
         bottom_dirty = false;
     }
-    gspWaitForVBlank();
+    if (settings.sync) gspWaitForVBlank();
 }
 
 void pal_soft_labels(const char *left, const char *right)
@@ -768,6 +810,7 @@ static void menu_draw(const CtrSettings *s, bool rotated)
 
 void ctr_menu_run(CtrSettings *s, const char *jar)
 {
+    wait_for_swap();
     uint64_t start = (uint64_t)raw_ms();
     bool rotated = (s->rotate < 0 ? (canvas_h > canvas_w) : s->rotate) != 0;
     release_all();
@@ -942,6 +985,8 @@ bool pal_poll_event(NjEvent *ev)
 
 void ctr_fatal(const char *msg)
 {
+    ctr_log_save(msg);
+    wait_for_swap();
     char log[2048];
     UiScreen *u = ui_screen(UI_BOTTOM);
     const UiHint hint[] = { { "START", "exit" } };
