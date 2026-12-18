@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 
 OUT=build/tests
 rm -rf "$OUT" && mkdir -p "$OUT/classes"
+cp tests/midlets/Prism/res/scene.m3g "$OUT/classes/" || exit 1
 javac -nowarn -Xlint:-options -encoding UTF-8 -source 1.4 -target 1.4 \
     -bootclasspath build/classlib.jar -extdirs "" \
     -d "$OUT/classes" tests/java/*.java || exit 1

@@ -1,0 +1,9 @@
+Manifest-Version: 1.0
+MIDlet-Name: Prism
+MIDlet-Version: 1.0.0
+MIDlet-Vendor: FantasticDima
+MIDlet-1: Prism, , Prism
+Nokia-MIDlet-Original-Display-Size: 240,320
+MicroEdition-Configuration: CLDC-1.1
+MicroEdition-Profile: MIDP-2.0
+

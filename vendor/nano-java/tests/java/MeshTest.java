@@ -40,6 +40,25 @@ public class MeshTest {
         tex.setBlending(Texture2D.FUNC_REPLACE);a.setTexture(0,tex);
         r.clear(null);r.render(vb,ib,a,null);
         expect(pixel(image,26,32)==255&&pixel(image,39,32)==0xffff00);
+        tex.setFiltering(Texture2D.FILTER_BASE_LEVEL,Texture2D.FILTER_LINEAR);
+        tex.setWrapping(Texture2D.WRAP_CLAMP,Texture2D.WRAP_CLAMP);
+        r.clear(null);r.render(vb,ib,a,null);
+        int mixed=pixel(image,32,32);
+        expect((mixed&255)>90 && (mixed&255)<150 && (mixed>>16)>120);
+        Fog fog=new Fog();
+        fog.setColor(0x00ffff);fog.setLinear(0,1);a.setFog(fog);
+        r.clear(null);r.render(vb,ib,a,null);
+        expect(pixel(image,32,32)==0x00ffff);
+        a.setFog(null);a.setTexture(0,null);
+        r.setDepthRange(1,0);r.clear(null);r.render(vb,ib,a,null);
+        vb.setDefaultColor(0xffff0000);
+        r.render(vb,ib,a,t);
+        expect(pixel(image,32,32)==0xff0000);
+        r.setDepthRange(0,1);
+        Image2D indexed=new Image2D(Image2D.RGB,2,1,new byte[]{1,0},new byte[]{0,0,-1,-1,-1,0});
+        tex.setImage(indexed);a.setTexture(0,tex);
+        r.clear(null);r.render(vb,ib,a,null);
+        expect(pixel(image,22,32)==0xffff00&&pixel(image,41,32)==255);
         r.releaseTarget();
         System.out.println("mesh OK");
     }
