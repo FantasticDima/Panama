@@ -27,7 +27,7 @@ Panama saves record stores under `sdmc:/3ds/j2me/rms/`.
 
 ## ForgeMark
 
-How does your 3DS compare to a Nokia N70? [ForgeMark.jar](https://github.com/FantasticDima/Panama/releases/download/v1.4/ForgeMark.jar)
+How does your 3DS compare to a Nokia N70? [ForgeMark.jar](https://github.com/FantasticDima/Panama/releases/latest/download/ForgeMark.jar)
 is a standalone J2ME benchmark built for both. Run the same 18 graphics,
 CPU and memory tests on each, or leave the furry torus spinning in **Stress
 Lab** to see how the frame rate holds up.
@@ -77,6 +77,7 @@ height=320
 rotate=auto
 sharp=1
 fps=0
+sync=0
 volume=80
 pointer=0
 stereo=0
@@ -91,6 +92,9 @@ room=0
   when the game fits and filters larger screens to keep small text readable.
   If a game looks too small, try **Fit** (`sharp=0`).
 - `fps=1` shows the frame rate. `volume` ranges from 0 to 100.
+- **Frame pacing** defaults to **Auto** (`sync=0`). Panama can start the next
+  game update while the screen refreshes. If a game runs too fast or its
+  timing feels off, try **Classic** (`sync=1`) for the v1.4 timing.
 - `pointer=1` starts with the touch mirror instead of the keypad.
 - `stereo=1` lets the 3D slider move the entire flat canvas in depth on
   stereoscopic models. Individual sprites stay on the same plane.
@@ -113,6 +117,10 @@ local broadcast discovery and unencrypted traffic, so use a trusted network
 that allows devices to communicate with each other.
 
 ## Compatibility
+
+If a game stops with a Java error, check `sdmc:/3ds/j2me/last-error.txt`.
+Panama keeps the last 16 KiB of console output for that launch. Copy the
+file before another failure replaces it.
 
 - **3D games:** experimental JSR-184 (M3G) support is built in. Panama can
   draw meshes created in Java with vertex colors, depth testing and a single
