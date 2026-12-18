@@ -84,10 +84,7 @@ public class Graphics {
         setColor((red << 16) | (green << 8) | blue);
     }
 
-    public void setColor(int RGB) {
-        rgb = RGB & 0xffffff;
-        pixel = 0x8000 | ((rgb >> 19) & 31) | (((rgb >> 11) & 31) << 5) | (((rgb >> 3) & 31) << 10);
-    }
+    public native void setColor(int RGB);
 
     public void setGrayScale(int value) {
         if (value < 0 || value > 255) {
@@ -131,31 +128,9 @@ public class Graphics {
         return cy2 - cy1;
     }
 
-    public void clipRect(int x, int y, int width, int height) {
-        int x1 = x + tx;
-        int y1 = y + ty;
-        int x2 = x1 + width;
-        int y2 = y1 + height;
-        if (x1 > cx1) cx1 = x1;
-        if (y1 > cy1) cy1 = y1;
-        if (x2 < cx2) cx2 = x2;
-        if (y2 < cy2) cy2 = y2;
-        if (cx2 < cx1) cx2 = cx1;
-        if (cy2 < cy1) cy2 = cy1;
-    }
+    public native void clipRect(int x, int y, int width, int height);
 
-    public void setClip(int x, int y, int width, int height) {
-        int x1 = x + tx;
-        int y1 = y + ty;
-        int x2 = x1 + width;
-        int y2 = y1 + height;
-        cx1 = Math.max(0, x1);
-        cy1 = Math.max(0, y1);
-        cx2 = Math.min(target.width, x2);
-        cy2 = Math.min(target.height, y2);
-        if (cx2 < cx1) cx2 = cx1;
-        if (cy2 < cy1) cy2 = cy1;
-    }
+    public native void setClip(int x, int y, int width, int height);
 
     public native void drawLine(int x1, int y1, int x2, int y2);
 

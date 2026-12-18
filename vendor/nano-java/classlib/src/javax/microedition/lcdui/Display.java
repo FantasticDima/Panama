@@ -232,7 +232,14 @@ public class Display {
     /* Tells the platform which commands sit on the soft keys (shown on the
      * DS keypad), only when they change. */
     private void updateSoftLabels(Displayable d) {
-        String[] labels = d.wantsSoftKeys() ? new String[2] : softLabels(d);
+        if (d.wantsSoftKeys()) {
+            if (shownLeft != null || shownRight != null) {
+                shownLeft = shownRight = null;
+                nanojava.Screen.softLabels(null, null);
+            }
+            return;
+        }
+        String[] labels = softLabels(d);
         if (!same(labels[0], shownLeft) || !same(labels[1], shownRight)) {
             shownLeft = labels[0];
             shownRight = labels[1];

@@ -19,7 +19,7 @@
 typedef struct {
     Field *img_width, *img_height, *img_pixels, *img_alpha;
     Field *g_target, *g_tx, *g_ty, *g_cx1, *g_cy1, *g_cx2, *g_cy2, *g_pixel, *g_stroke;
-    Field *g_font, *f_size, *f_style;
+    Field *g_rgb, *g_font, *f_size, *f_style;
 } Fields;
 
 static Fields F;
@@ -53,6 +53,7 @@ static void init_fields(void)
     F.g_cx2 = field(G, "cx2", "I");
     F.g_cy2 = field(G, "cy2", "I");
     F.g_pixel = field(G, "pixel", "I");
+    F.g_rgb = field(G, "rgb", "I");
     F.g_stroke = field(G, "stroke", "I");
     F.g_font = field(G, "font", "Ljavax/microedition/lcdui/Font;");
     F.f_size = field(FN, "sizeIndex", "I");
@@ -104,6 +105,51 @@ static bool ctx_of(Thread *t, Object *g, Ctx *x)
 
 /* ------------------------------------------------------------------------ */
 /* Graphics                                                                 */
+
+static int G_setColor(Thread *t, Slot *args, Slot *ret)
+{
+    init_fields();
+    SET_INT(args[0].ref, F.g_rgb, A(1) & 0xffffff);
+    SET_INT(args[0].ref, F.g_pixel, gfx_pack(A(1)));
+    return NATIVE_OK;
+}
+
+/* Preserve Java's wrapping coordinate arithmetic. setClip can restore an
+ * empty clip, so it must not use G_BEGIN's empty-rectangle early return. */
+static void apply_clip(Slot *args, Clip bounds)
+{
+    Object *g = args[0].ref;
+    jint x = (jint)((uint32_t)A(1) + GET_INT(g, F.g_tx));
+    jint y = (jint)((uint32_t)A(2) + GET_INT(g, F.g_ty));
+    jint right = (jint)((uint32_t)x + A(3));
+    jint bottom = (jint)((uint32_t)y + A(4));
+    if (x < bounds.x1) x = bounds.x1;
+    if (y < bounds.y1) y = bounds.y1;
+    if (right > bounds.x2) right = bounds.x2;
+    if (bottom > bounds.y2) bottom = bounds.y2;
+    SET_INT(g, F.g_cx1, x);
+    SET_INT(g, F.g_cy1, y);
+    SET_INT(g, F.g_cx2, right < x ? x : right);
+    SET_INT(g, F.g_cy2, bottom < y ? y : bottom);
+}
+
+static int G_setClip(Thread *t, Slot *args, Slot *ret)
+{
+    init_fields();
+    Object *img = GET_REF(args[0].ref, F.g_target);
+    if (!img) { NPE(t); return NATIVE_OK; }
+    apply_clip(args, (Clip){0, 0, GET_INT(img, F.img_width), GET_INT(img, F.img_height)});
+    return NATIVE_OK;
+}
+
+static int G_clipRect(Thread *t, Slot *args, Slot *ret)
+{
+    init_fields();
+    Object *g = args[0].ref;
+    apply_clip(args, (Clip){GET_INT(g, F.g_cx1), GET_INT(g, F.g_cy1),
+                            GET_INT(g, F.g_cx2), GET_INT(g, F.g_cy2)});
+    return NATIVE_OK;
+}
 
 static int G_fillRect(Thread *t, Slot *args, Slot *ret)
 {
@@ -591,6 +637,9 @@ invalid:
 
 static const NativeEntry lcdui_natives[] = {
     {"javax/microedition/m3g/Graphics3D", "raster", "(Ljavax/microedition/lcdui/Graphics;[I[F[I[S[I)V", M3G_raster},
+    {G, "setColor", "(I)V", G_setColor},
+    {G, "setClip", "(IIII)V", G_setClip},
+    {G, "clipRect", "(IIII)V", G_clipRect},
     {G, "fillRect", NULL, G_fillRect},
     {G, "drawRect", NULL, G_drawRect},
     {G, "drawLine", NULL, G_drawLine},
