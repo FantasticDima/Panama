@@ -1,0 +1,6 @@
+MIDlet-Name: Logic
+MIDlet-Version: 1.0.0
+MIDlet-Vendor: Panama
+MIDlet-1: Logic, , Logic
+MicroEdition-Configuration: CLDC-1.1
+MicroEdition-Profile: MIDP-2.0

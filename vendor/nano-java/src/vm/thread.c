@@ -274,6 +274,10 @@ int vm_run(void)
     while (!vm.exit_requested) {
         if (vm_poll_hook)
             vm_poll_hook();
+        /* A platform menu can end the session while polling input. Don't
+         * dispatch another Java callback, paint or wait after that point. */
+        if (vm.exit_requested)
+            break;
 
         jlong now = pal_time_ms();
         jlong next_wake = -1;

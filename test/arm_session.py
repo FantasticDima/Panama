@@ -1,0 +1,196 @@
+"""Run the linked 3DS VM under Unicorn's ARM11 MPCore CPU.
+
+Requires devkitARM and unicorn 2.1. SDK I/O, audio hardware, time and the
+SD file are simulated. Counts are ARM instructions, not hardware timings.
+Only run trusted local test MIDlets.
+"""
+import argparse
+from bisect import bisect_right
+from collections import Counter
+import os
+from pathlib import Path
+import struct
+import subprocess
+import zlib
+
+from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE
+from unicorn.arm_const import (UC_CPU_ARM_11MPCORE, UC_ARM_REG_C1_C0_2,
+    UC_ARM_REG_FPEXC, UC_ARM_REG_PC, UC_ARM_REG_LR, UC_ARM_REG_SP,
+    UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)
+
+root = Path(__file__).resolve().parents[1] / 'vendor/nano-java'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('jar', type=Path, nargs='?', default=root/'build/midlets/Prism.jar')
+parser.add_argument('--elf', type=Path, default=root/'platform/3ds/Panama.elf')
+parser.add_argument('--frames', type=int, default=5)
+parser.add_argument('--runs', type=int, default=1)
+parser.add_argument('--soft-key', action='store_true')
+parser.add_argument('--profile', action='store_true')
+parser.add_argument('--tone', action='store_true', help='require non-silent mixer output before exit')
+opt = parser.parse_args()
+if opt.frames < 1 or opt.runs < 1:
+    parser.error('frames and runs must be positive')
+# Full 400x240 RGB565 frames from the pre-optimization v1.7 build.
+# Limit comparisons to our own fixtures, with a deterministic animation clock.
+expected = {
+    root/'build/midlets/Prism.jar': (0x4768288d, 0xc198968a, 0xd5d26618, 0xbe39100a, 0xbb1c2578),
+    root/'build/midlets/scroll.jar': (0xe1d5f435, 0xb27c7e8d, 0x9f373ff6, 0xa34836b6,
+                                      0xc495945f, 0x7601b0a8),
+    root/'build/midlets/exit.jar': (0x91875ccc,),
+    root/'build/midlets/logic.jar': (0xc445fdb6, 0x52eeb366, 0x382d32dd, 0x47d456fb),
+}.get(opt.jar.resolve(), ())
+nm = Path(os.environ.get('DEVKITARM', 'C:/devkitPro/devkitARM'))/'bin/arm-none-eabi-nm'
+if os.name == 'nt' and not nm.parent.exists():
+    nm = Path('C:/devkitPro/devkitARM/bin/arm-none-eabi-nm.exe')
+symbols = {name: int(addr, 16) for line in subprocess.check_output([nm, opt.elf], text=True).splitlines()
+           if len(line.split()) == 3 for addr, kind, name in [line.split()]}
+cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+cpu.ctl_set_cpu_model(UC_CPU_ARM_11MPCORE)
+cpu.reg_write(UC_ARM_REG_C1_C0_2, 0xf00000)
+cpu.reg_write(UC_ARM_REG_FPEXC, 1 << 30)
+cpu.mem_map(0x100000, 63 << 20)
+elf = opt.elf.read_bytes()
+phoff = struct.unpack_from('<I', elf, 28)[0]
+stride, count = struct.unpack_from('<HH', elf, 42)
+for i in range(count):
+    kind, offset, addr, _, size = struct.unpack_from('<5I', elf, phoff + i*stride)
+    if kind == 1:
+        cpu.mem_write(addr, elf[offset:offset+size])
+
+TOP, BOTTOM, SETTINGS, FAILED, NAME, JAR = 0x300000, 0x340000, 0x380000, 0x380100, 0x380200, 0x400000
+STACK, STOP = 0x3ff0000, 0x3fff000
+jar = opt.jar.read_bytes()
+assert len(jar) < 12 << 20
+cpu.mem_write(JAR, jar)
+cpu.mem_write(NAME, b'test.jar\0')
+brk = 0x1000000
+instructions = clock = frames = menu = 0
+audio = 0x390000
+queued = set()
+cost = Counter()
+functions = sorted((addr, name) for name, addr in symbols.items() if 0x100000 <= addr < 0x150000)
+addresses = [addr for addr, name in functions]
+read, write = cpu.reg_read, cpu.reg_write
+r0, r1 = UC_ARM_REG_R0, UC_ARM_REG_R1
+
+
+def block(uc, pc, size, data):
+    global instructions
+    instructions += size // 4
+    if opt.profile and frames >= 2:
+        cost[pc] += size // 4
+
+
+def sdk(uc, pc, size, name):
+    global brk, clock, frames, menu, previous, heard
+    value = 0
+    if name == '_sbrk_r':
+        value = brk
+        brk += (read(r1) ^ 0x80000000) - 0x80000000
+        assert 0x1000000 <= brk < STACK - 0x100000
+    elif name == '__getreent':
+        value = symbols['_impure_data']
+    elif name == 'zip_open_file':
+        write(r0, JAR)
+        write(r1, len(jar))
+        write(UC_ARM_REG_PC, symbols['zip_open_mem'])
+        return
+    elif name == 'aptMainLoop':
+        value = 1
+    elif name == 'linearAlloc':
+        assert read(r0) == 8192
+        value = audio
+    elif name == 'ndspChnWaveBufAdd':
+        assert read(r1) not in queued
+        queued.add(read(r1))
+        heard |= any(cpu.mem_read(audio, 8192))
+    elif name == 'ndspChnWaveBufClear':
+        queued.clear()
+    elif name == 'gfxGetFramebuffer':
+        value = BOTTOM if read(r0) else TOP
+    elif name == 'gfxScreenSwapBuffers' and not read(r0):
+        frames += 1
+        crc = zlib.crc32(cpu.mem_read(TOP, 400*240*2))
+        print(f'frame {frames}: {instructions-previous:,} ARM instructions, CRC {crc:08x}', flush=True)
+        if frames <= len(expected):
+            assert crc == expected[frames-1], f'frame {frames} differs from reference'
+        previous = instructions
+    elif name in ('svcGetSystemTick', 'osGetTime'):
+        # Idealized half of 268 MHz at one instruction per cycle. No attempt
+        # to model memory stalls, VFP latency, DSP scheduling or vblank.
+        ms = clock + instructions // 134000
+        # Keep animation poses identical when comparing different binaries.
+        value = ms * 268111 if name == 'svcGetSystemTick' else 24 * (frames * 7 + 5)
+        write(r1, value >> 32)
+    elif name == 'svcSleepThread':
+        clock += max(1, read(r0) // 1000000)
+    elif name == 'hidKeysHeld' and frames >= opt.frames:
+        value = 2 if opt.soft_key else 4
+    elif name == 'hidKeysDown':
+        menu += 1
+        value = 2
+    elif name == 'pal_console_write':
+        print(bytes(cpu.mem_read(read(r0), read(r1))).decode(errors='replace'), end='')
+        return
+    elif name == 'pal_fatal':
+        raise RuntimeError(bytes(cpu.mem_read(read(r0), 120)))
+    write(r0, value & 0xffffffff)
+    write(UC_ARM_REG_PC, read(UC_ARM_REG_LR))
+
+
+def call(name, *args):
+    for reg, value in zip([r0, r1, UC_ARM_REG_R2, UC_ARM_REG_R3], args):
+        write(reg, value)
+    write(UC_ARM_REG_LR, STOP)
+    write(UC_ARM_REG_SP, STACK)
+    cpu.mem_write(STACK, struct.pack('<3I', 10 << 20, STACK, FAILED))
+    try:
+        cpu.emu_start(symbols[name], STOP, timeout=100_000_000)
+        assert read(UC_ARM_REG_PC) == STOP, 'timeout'
+    except Exception:
+        print('PC/LR:', hex(read(UC_ARM_REG_PC)), hex(read(UC_ARM_REG_LR)))
+        raise
+
+
+cpu.hook_add(UC_HOOK_BLOCK, block)
+for name in """__getreent _sbrk_r __malloc_lock __malloc_unlock __syscall_lock_acquire
+    __syscall_lock_release __syscall_lock_acquire_recursive __syscall_lock_release_recursive
+    zip_open_file aptMainLoop gfxGetFramebuffer gfxFlushBuffers gfxScreenSwapBuffers
+    gfxSet3D GSPGPU_FlushDataCache gspIsPresentPending gspWaitForEvent svcGetSystemTick
+    osGetTime svcSleepThread hidScanInput hidKeysHeld hidKeysDown hidCircleRead irrstCstickRead
+    hidTouchRead pal_console_write pal_fatal""".split():
+    addr = symbols[name]
+    cpu.hook_add(UC_HOOK_CODE, sdk, name, addr, addr)
+
+if 'rgb_lut' in symbols:
+    def rgb(p):
+        g = (p >> 5) & 31
+        return ((p & 31) << 11) | (g << 6) | ((g >> 4) << 5) | (p >> 10)
+    cpu.mem_write(symbols['rgb_lut'], struct.pack('<32768H', *map(rgb, range(32768))))
+call('ui_init')
+if opt.tone:
+    for name in """ndspInit ndspSetOutputMode ndspChnSetInterp ndspChnSetRate ndspChnSetFormat
+        ndspChnSetMix linearAlloc ndspSetMasterVol DSP_FlushDataCache ndspChnWaveBufAdd
+        ndspChnWaveBufClear ndspExit linearFree""".split():
+        addr = symbols[name]
+        cpu.hook_add(UC_HOOK_CODE, sdk, name, addr, addr)
+    call('ctr_audio_init')
+call('ctr_settings_defaults', SETTINGS)
+for _ in range(opt.runs):
+    frames = menu = 0
+    heard = False
+    previous = instructions
+    cpu.mem_write(symbols['ctr_quit_session'], b'\0')
+    call('ctr_run_vm', NAME, 0, 0, SETTINGS)
+    assert read(r0) == 0 and not cpu.mem_read(FAILED, 1)[0]
+    assert frames == opt.frames and menu == (0 if opt.soft_key else 1)
+    if opt.tone:
+        assert heard and not queued, 'tone not mixed or queued buffers not released'
+    print('PASS: ARM session exited, native heap retained', brk - 0x1000000)
+if opt.tone:
+    call('ctr_audio_exit')
+if opt.profile:
+    totals = Counter()
+    for pc, n in cost.items():
+        totals[functions[bisect_right(addresses, pc)-1][1]] += n
+    print(totals.most_common(12))

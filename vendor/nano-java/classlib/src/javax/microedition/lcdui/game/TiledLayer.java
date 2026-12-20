@@ -10,7 +10,6 @@ public class TiledLayer extends Layer {
     private Image image;
     private int tileWidth;
     private int tileHeight;
-    private int tilesPerRow;
     private int tileCount;
     /* animated[i] is the static tile shown for animated tile -(i + 1). */
     private int[] animated = new int[4];
@@ -18,7 +17,7 @@ public class TiledLayer extends Layer {
 
     public TiledLayer(int columns, int rows, Image image, int tileWidth, int tileHeight) {
         super(0, 0);
-        if (columns < 1 || rows < 1) {
+        if (columns < 1 || rows < 1 || columns > Integer.MAX_VALUE / rows) {
             throw new IllegalArgumentException();
         }
         this.columns = columns;
@@ -39,8 +38,7 @@ public class TiledLayer extends Layer {
         image = img;
         tileWidth = tw;
         tileHeight = th;
-        tilesPerRow = iw / tw;
-        tileCount = tilesPerRow * (ih / th);
+        tileCount = (iw / tw) * (ih / th);
         setSize(columns * tw, rows * th);
     }
 
@@ -151,14 +149,6 @@ public class TiledLayer extends Layer {
         return image;
     }
 
-    int tileSourceX(int tile) {
-        return ((tile - 1) % tilesPerRow) * tileWidth;
-    }
-
-    int tileSourceY(int tile) {
-        return ((tile - 1) / tilesPerRow) * tileHeight;
-    }
-
     public final void paint(Graphics g) {
         if (g == null) {
             throw new NullPointerException();
@@ -166,26 +156,9 @@ public class TiledLayer extends Layer {
         if (!visible) {
             return;
         }
-        int x1 = Math.max(g.getClipX(), x);
-        int y1 = Math.max(g.getClipY(), y);
-        int x2 = Math.min(g.getClipX() + g.getClipWidth(), x + width);
-        int y2 = Math.min(g.getClipY() + g.getClipHeight(), y + height);
-        if (x1 >= x2 || y1 >= y2) {
-            return;
-        }
-        int c1 = (x1 - x) / tileWidth;
-        int c2 = (x2 - 1 - x) / tileWidth;
-        int r1 = (y1 - y) / tileHeight;
-        int r2 = (y2 - 1 - y) / tileHeight;
-        for (int row = r1; row <= r2; row++) {
-            int ty = y + row * tileHeight;
-            for (int col = c1; col <= c2; col++) {
-                int tile = staticTileAt(col, row);
-                if (tile != 0) {
-                    g.drawRegion(image, tileSourceX(tile), tileSourceY(tile), tileWidth, tileHeight,
-                            Sprite.TRANS_NONE, x + col * tileWidth, ty, Graphics.TOP | Graphics.LEFT);
-                }
-            }
-        }
+        paintTiles(g, image, cells, animated, columns, tileWidth, tileHeight, x, y);
     }
+
+    private static native void paintTiles(Graphics g, Image image, int[] cells, int[] animated,
+                                          int columns, int tw, int th, int x, int y);
 }

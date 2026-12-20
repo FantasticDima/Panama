@@ -123,7 +123,9 @@ static int next_sample(Channel *c)
     int s = 0;
     switch (c->kind) {
     case CH_WAVE:
-        s = c->wave[(c->pos >> 32) % c->len] * 256;
+        /* The synth normally supplies a fixed power-of-two waveform. */
+        s = c->wave[c->len == SYNTH_WAVE_LEN ?
+            (uint32_t)(c->pos >> 32) % SYNTH_WAVE_LEN : (uint32_t)(c->pos >> 32) % c->len] * 256;
         break;
     case CH_PCM:
         if ((c->pos >> 32) >= c->len) {
@@ -154,12 +156,21 @@ static int next_sample(Channel *c)
 
 static void mix_frames(int16_t *out, uint32_t frames)
 {
+    /* Channel state can only change between buffers, apart from a PCM
+     * sample ending. Don't scan all 16 voices for each stereo sample. */
+    Channel *active[SYNTH_CHANNELS];
+    int count = 0;
+    for (int i = 0; i < SYNTH_CHANNELS; i++)
+        if (channels[i].kind != CH_OFF)
+            active[count++] = &channels[i];
+    if (!count) {
+        memset(out, 0, frames * 2 * sizeof *out);
+        return;
+    }
     for (uint32_t f = 0; f < frames; f++) {
         int32_t l = 0, r = 0;
-        for (int i = 0; i < SYNTH_CHANNELS; i++) {
-            Channel *c = &channels[i];
-            if (c->kind == CH_OFF)
-                continue;
+        for (int i = 0; i < count; i++) {
+            Channel *c = active[i];
             int32_t s = next_sample(c) * c->vol / 127;
             l += s * (127 - c->pan) / 127;
             r += s * c->pan / 127;
@@ -258,14 +269,23 @@ void ctr_audio_silence(void)
 
     for (int i = 0; i < SYNTH_SLOTS; i++)
         synth_stop(i);
-    for (int i = 0; i < SYNTH_CHANNELS; i++)
-        channels[i].kind = CH_OFF;
+    memset(channels, 0, sizeof channels);
 
     ndspChnWaveBufClear(0);
     started = 0;
     tick_acc = 0;
     for (int i = 0; i < NBUFS; i++)
         wb[i].status = NDSP_WBUF_FREE;
+}
+
+void ctr_audio_exit(void)
+{
+    if (!ready) return;
+    ctr_audio_silence();
+    ready = false;
+    ndspExit();
+    linearFree(mixbuf);
+    mixbuf = NULL;
 }
 
 void ctr_audio_set_volume(int volume)

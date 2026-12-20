@@ -5,19 +5,14 @@ public class Transform {
     final float[] m = new float[16];
     public Transform() { setIdentity(); }
     public Transform(Transform t) { set(t); }
-    public void setIdentity() {
-        for (int i=0; i<16; i++) m[i] = i%5 == 0 ? 1 : 0;
-    }
+    private static final float[] IDENTITY = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    public void setIdentity() { set(IDENTITY); }
     public void set(Transform t) { set(t.m); }
     public void set(float[] v) { System.arraycopy(v,0,m,0,16); }
     public void get(float[] v) { System.arraycopy(m,0,v,0,16); }
-    public void postMultiply(Transform t) {
-        float[] r = new float[16];
-        for (int i=0; i<16; i+=4)
-            for (int j=0; j<4; j++)
-                for (int k=0; k<4; k++) r[i+j] += m[i+k]*t.m[k*4+j];
-        set(r);
-    }
+    private static native void multiply(float[] left, float[] right);
+    private static native void inverse(float[] matrix);
+    public void postMultiply(Transform t) { multiply(m, t.m); }
     public void postTranslate(float x,float y,float z) {
         for (int i=0;i<16;i+=4) m[i+3]+=m[i]*x+m[i+1]*y+m[i+2]*z;
     }
@@ -48,21 +43,7 @@ public class Transform {
             float v=m[i*4+j];m[i*4+j]=m[j*4+i];m[j*4+i]=v;
         }
     }
-    public void invert() {
-        float[] a=new float[32];
-        for(int i=0;i<4;i++){System.arraycopy(m,i*4,a,i*8,4);a[i*8+4+i]=1;}
-        for(int i=0;i<4;i++){
-            int p=i*8,b=p;
-            for(int j=p+8;j<32;j+=8)if(Math.abs(a[j+i])>Math.abs(a[b+i]))b=j;
-            float f=a[b+i];
-            if(f==0)throw new ArithmeticException();
-            for(int k=0;k<8;k++){float v=a[b+k];a[b+k]=a[p+k];a[p+k]=v/f;}
-            for(int j=0;j<32;j+=8)if(j!=p){
-                f=a[j+i];for(int k=0;k<8;k++)a[j+k]-=f*a[p+k];
-            }
-        }
-        for(int i=0;i<4;i++)System.arraycopy(a,i*8+4,m,i*4,4);
-    }
+    public void invert() { inverse(m); }
     void apply(float[] out,int i,float x,float y,float z,float w) {
         for(int j=0;j<16;j+=4)out[i++]=m[j]*x+m[j+1]*y+m[j+2]*z+m[j+3]*w;
     }

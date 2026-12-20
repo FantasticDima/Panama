@@ -109,7 +109,8 @@ enum {
 
 typedef struct CPEntry {
     uint8_t tag;
-    uint8_t resolved;
+    uint8_t resolved;       /* Fieldref: 0 unresolved, 1/2 slots, or CP_STATIC_SLOT */
+    uint16_t field_offset;  /* cached in the padding before the value union */
     union {
         jint        i;
         jfloat      f;
@@ -118,10 +119,13 @@ typedef struct CPEntry {
         struct { uint16_t a, b; } ref;   /* class/nat index, name/desc index */
         Class      *cls;
         Field      *field;
+        Slot       *static_slot;
         Method     *method;
         Object     *str;
     } v;
 } CPEntry;
+
+enum { CP_STATIC_SLOT = 3 }; /* initialized single-slot static field */
 
 typedef struct ExcEntry {
     uint16_t start, end, handler, catch_type;
@@ -139,6 +143,7 @@ typedef int (*NativeFn)(Thread *t, Slot *args, Slot *ret);
 enum {
     NATIVE_OK = 0,   /* returned normally (or threw: t->exception set) */
     NATIVE_BLOCK,    /* thread blocked: the invoke is re-executed later */
+    NATIVE_YIELD,    /* void call completed; poll before continuing */
     NATIVE_INVOKE    /* push result, then call t->tail_method (see interp.c) */
 };
 
@@ -159,7 +164,10 @@ struct Method {
     uint16_t        n_exc;
     uint16_t        n_lines;
     LineEntry      *lines;
-    NativeFn        native;
+    union {
+        NativeFn    native;   /* ACC_NATIVE */
+        uint8_t     shortcut; /* bytecode methods only */
+    };
 };
 
 struct Field {
@@ -394,6 +402,7 @@ void    sched_wake(Thread *t);
 #define NJ_HOT
 #endif
 NJ_HOT void interp_run(Thread *t, int budget);
+bool interp_prepare(Method *m);
 bool    interp_push_frame(Thread *t, Method *m, Slot *args);
 int     interp_ensure_init(Thread *t, Class *c);  /* 1 ready, 0 retry, -1 exc */
 void    vm_throw(Thread *t, Object *exc);

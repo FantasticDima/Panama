@@ -214,7 +214,8 @@ static Field *resolve_field(Thread *t, Class *cur, uint16_t idx)
         return NULL;
     }
     e->v.field = f;
-    e->resolved = 1;
+    e->field_offset = f->offset;
+    e->resolved = (f->desc[0] == 'J' || f->desc[0] == 'D') ? 2 : 1;
     return f;
 }
 
@@ -254,21 +255,26 @@ static Object *resolve_string(Thread *t, Class *cur, uint16_t idx)
 /* ------------------------------------------------------------------------ */
 /* Frames and class initialization                                          */
 
-bool interp_push_frame(Thread *t, Method *m, Slot *args)
+static inline Frame *push_frame(Thread *t, Method *m, Slot *args, Object *lock, uint8_t skip)
 {
     if (t->depth >= t->max_frames ||
-        args + m->max_locals + m->max_stack > t->stack_limit) {
+        m->max_locals + m->max_stack > t->stack_limit - args) {
         vm_throw_new(t, "java/lang/StackOverflowError", NULL);
-        return false;
+        return NULL;
     }
     Frame *f = &t->frames[t->depth++];
     f->m = m;
     f->pc = m->code;
     f->locals = args;
     f->sp = args + m->max_locals;
-    f->lock = NULL;
-    f->ret_skip = 0;
-    return true;
+    f->lock = lock;
+    f->ret_skip = skip;
+    return f;
+}
+
+bool interp_push_frame(Thread *t, Method *m, Slot *args)
+{
+    return push_frame(t, m, args, NULL, 0) != NULL;
 }
 
 static bool set_constant_values(Thread *t, Class *c)
@@ -396,7 +402,10 @@ static Array *multi_array(Thread *t, Class *c, int dims, const jint *counts)
 
 #ifdef NJ_OPSTATS
 uint64_t nj_opstats[256];
+#else
+#include "scanloop.h"
 #endif
+#include "prepare.h"
 
 /* Inline cache for interface calls, keyed by call site. */
 static struct { const uint8_t *pc; Class *cls; Method *m; } icache[256];
@@ -404,6 +413,9 @@ static struct { const uint8_t *pc; Class *cls; Method *m; } icache[256];
 void interp_reset(void)
 {
     memset(icache, 0, sizeof icache);
+#ifndef NJ_OPSTATS
+    memset(scan_cache, 0, sizeof scan_cache);
+#endif
 }
 
 static Method *icache_lookup(const uint8_t *pc, Class *cls, Method *im)
@@ -489,18 +501,41 @@ NJ_HOT void interp_run(Thread *t, int budget)
 #ifdef NJ_OPSTATS
         nj_opstats[*pc]++;
 #endif
+#if defined(NJ_3DS) || defined(NJ_THREADED_DISPATCH)
+        /* One indexed branch for every possible byte, including invalid
+         * opcodes. Keep the portable switch and share all handlers. */
+#define OP(n) case n: op_##n
+#define ROW(n) \
+    &&op_0x##n##0, &&op_0x##n##1, &&op_0x##n##2, &&op_0x##n##3, \
+    &&op_0x##n##4, &&op_0x##n##5, &&op_0x##n##6, &&op_0x##n##7, \
+    &&op_0x##n##8, &&op_0x##n##9, &&op_0x##n##a, &&op_0x##n##b, \
+    &&op_0x##n##c, &&op_0x##n##d, &&op_0x##n##e, &&op_0x##n##f
+        static const void *const targets[256] = {
+            ROW(0), ROW(1), ROW(2), ROW(3), ROW(4), ROW(5),
+            ROW(6), ROW(7), ROW(8), ROW(9), ROW(a), ROW(b),
+            &&op_0xc0, &&op_0xc1, &&op_0xc2, &&op_0xc3, &&op_0xc4,
+            &&op_0xc5, &&op_0xc6, &&op_0xc7, &&op_0xc8, &&op_0xc9,
+            &&op_0xca, &&op_0xcb, &&op_0xcc, &&op_0xcd, &&op_0xce, &&op_0xcf,
+            ROW(d), ROW(e),
+            [0xf0 ... 0xff] = &&illegal
+        };
+#undef ROW
+        goto *targets[*pc];
+#else
+#define OP(n) case n
+#endif
         switch (*pc) {
-        case 0x00: /* nop */ pc++; break;
-        case 0x01: PUSH_R(NULL); pc++; break;
-        case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08:
+        OP(0x00): /* nop */ pc++; break;
+        OP(0x01): PUSH_R(NULL); pc++; break;
+        OP(0x02): OP(0x03): OP(0x04): OP(0x05): OP(0x06): OP(0x07): OP(0x08):
             PUSH_I(*pc - 0x03); pc++; break;                        /* iconst_<n> */
-        case 0x09: case 0x0a: PUSH_L(*pc - 0x09); pc++; break;     /* lconst */
-        case 0x0b: case 0x0c: case 0x0d: PUSH_F((jfloat)(*pc - 0x0b)); pc++; break;
-        case 0x0e: case 0x0f: PUSH_D((jdouble)(*pc - 0x0e)); pc++; break;
-        case 0x10: PUSH_I((jbyte)pc[1]); pc += 2; break;            /* bipush */
-        case 0x11: PUSH_I(S2(pc + 1)); pc += 3; break;              /* sipush */
+        OP(0x09): OP(0x0a): PUSH_L(*pc - 0x09); pc++; break;     /* lconst */
+        OP(0x0b): OP(0x0c): OP(0x0d): PUSH_F((jfloat)(*pc - 0x0b)); pc++; break;
+        OP(0x0e): OP(0x0f): PUSH_D((jdouble)(*pc - 0x0e)); pc++; break;
+        OP(0x10): PUSH_I((jbyte)pc[1]); pc += 2; break;            /* bipush */
+        OP(0x11): PUSH_I(S2(pc + 1)); pc += 3; break;              /* sipush */
 
-        case 0x12: case 0x13: {                                     /* ldc, ldc_w */
+        OP(0x12): OP(0x13): {                                     /* ldc, ldc_w */
             uint16_t idx = *pc == 0x12 ? pc[1] : U2(pc + 1);
             CPEntry *e = &cp[idx];
             if (e->tag == CONSTANT_String) {
@@ -521,7 +556,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc += *pc == 0x12 ? 2 : 3;
             break;
         }
-        case 0x14: {                                                /* ldc2_w */
+        OP(0x14): {                                                /* ldc2_w */
             uint16_t idx = U2(pc + 1);
             sp[0].i = (jint)cp[idx + 1].v.u;
             sp[1].i = (jint)cp[idx].v.u;
@@ -531,51 +566,81 @@ NJ_HOT void interp_run(Thread *t, int budget)
         }
 
         /* Loads */
-        case 0x15: case 0x17: case 0x19: *sp++ = lv[pc[1]]; pc += 2; break;
-        case 0x16: case 0x18: sp[0] = lv[pc[1]]; sp[1] = lv[pc[1] + 1]; sp += 2; pc += 2; break;
-        case 0x1a: case 0x1b: case 0x1c: case 0x1d: *sp++ = lv[*pc - 0x1a]; pc++; break;
-        case 0x1e: case 0x1f: case 0x20: case 0x21: {
+        OP(0x15): OP(0x17): OP(0x19): *sp++ = lv[pc[1]]; pc += 2; break;
+        OP(0x16): OP(0x18): sp[0] = lv[pc[1]]; sp[1] = lv[pc[1] + 1]; sp += 2; pc += 2; break;
+        OP(0x1a): OP(0x1b): OP(0x1c): OP(0x1d): *sp++ = lv[*pc - 0x1a]; pc++; break;
+        OP(0x1e): OP(0x1f): OP(0x20): OP(0x21): {
             int n = *pc - 0x1e; sp[0] = lv[n]; sp[1] = lv[n + 1]; sp += 2; pc++; break;
         }
-        case 0x22: case 0x23: case 0x24: case 0x25: *sp++ = lv[*pc - 0x22]; pc++; break;
-        case 0x26: case 0x27: case 0x28: case 0x29: {
+        OP(0x22): OP(0x23): OP(0x24): OP(0x25): *sp++ = lv[*pc - 0x22]; pc++; break;
+        OP(0x26): OP(0x27): OP(0x28): OP(0x29): {
             int n = *pc - 0x26; sp[0] = lv[n]; sp[1] = lv[n + 1]; sp += 2; pc++; break;
         }
-        case 0x2a: case 0x2b: case 0x2c: case 0x2d:
-            *sp++ = lv[*pc - 0x2a];
-            pc++;
-#ifndef NJ_OPSTATS
-            if (*pc == 0xb4) goto getfield;
-#endif
+        OP(0x2a): OP(0x2b): OP(0x2c): OP(0x2d): *sp++ = lv[*pc - 0x2a]; pc++; break;
+        OP(0xe0): OP(0xe1): OP(0xe2): OP(0xe3): OP(0xe7): {
+            Slot receiver = lv[*pc == 0xe7 ? pc[1] : *pc - 0xe0];
+            pc += *pc == 0xe7 ? 2 : 1;
+            CPEntry *e = &cp[U2(pc + 1)];
+            if (receiver.ref && e->resolved == 1) {
+                *sp++ = FIELDS(receiver.ref)[e->field_offset];
+                pc += 3;
+            } else *sp++ = receiver; /* retry at the original getfield */
             break;
+        }
+        OP(0xe4): OP(0xe5): {
+            Object *a = lv[0].ref;
+            int idx = *pc == 0xe4 ? pc[1] - 3 : (jbyte)pc[2];
+            int len = *pc == 0xe4 ? 5 : 6;
+            if (a && (unsigned)idx < (unsigned)ARRAY_LEN(a)) {
+                lv[pc[len-1]].i = ARRAY_DATA(a, jshort)[idx];
+                pc += len;
+            } else {
+                PUSH_R(a);
+                pc++; /* preserve the faulting saload and exception table */
+            }
+            break;
+        }
+        OP(0xe6): lv[pc[2]] = sp[-1]; pc += 3; break;
+        OP(0xe8): lv[pc[2]].i = (jint)((uint32_t)sp[-2].i + sp[-1].i); sp -= 2; pc += 3; break;
+        OP(0xe9): lv[pc[2]].i = (jint)((uint32_t)sp[-2].i - sp[-1].i); sp -= 2; pc += 3; break;
+        OP(0xea): OP(0xeb): OP(0xec): OP(0xed):
+            *sp++ = lv[*pc - 0xea]; *sp++ = lv[pc[1] - 0x1a]; pc += 2; break;
+        OP(0xee):
+            lv[pc[1]].i = (jint)((uint32_t)lv[pc[1]].i + (jbyte)pc[2]);
+            pc += 3;
+            BRANCH(S2(pc + 1));
+        OP(0xef):
+            sp[0] = lv[pc[1]]; sp[1] = lv[pc[3]];
+            sp[2] = lv[pc[5]]; sp[3] = lv[pc[7]];
+            pc += 8; sp += 4; break;
 
-        case 0x2e: ALOAD(jint, PUSH_I); break;                      /* iaload */
-        case 0x2f: ALOAD(jlong, PUSH_L); break;                     /* laload */
-        case 0x30: ALOAD(jfloat, PUSH_F); break;                    /* faload */
-        case 0x31: ALOAD(jdouble, PUSH_D); break;                   /* daload */
-        case 0x32: ALOAD(Object *, PUSH_R); break;                  /* aaload */
-        case 0x33: ALOAD(jbyte, PUSH_I); break;                     /* baload */
-        case 0x34: ALOAD(jchar, PUSH_I); break;                     /* caload */
-        case 0x35: ALOAD(jshort, PUSH_I); break;                    /* saload */
+        OP(0x2e): ALOAD(jint, PUSH_I); break;                      /* iaload */
+        OP(0x2f): ALOAD(jlong, PUSH_L); break;                     /* laload */
+        OP(0x30): ALOAD(jfloat, PUSH_F); break;                    /* faload */
+        OP(0x31): ALOAD(jdouble, PUSH_D); break;                   /* daload */
+        OP(0x32): ALOAD(Object *, PUSH_R); break;                  /* aaload */
+        OP(0x33): ALOAD(jbyte, PUSH_I); break;                     /* baload */
+        OP(0x34): ALOAD(jchar, PUSH_I); break;                     /* caload */
+        OP(0x35): ALOAD(jshort, PUSH_I); break;                    /* saload */
 
         /* Stores */
-        case 0x36: case 0x38: case 0x3a: lv[pc[1]] = *--sp; pc += 2; break;
-        case 0x37: case 0x39: sp -= 2; lv[pc[1]] = sp[0]; lv[pc[1] + 1] = sp[1]; pc += 2; break;
-        case 0x3b: case 0x3c: case 0x3d: case 0x3e: lv[*pc - 0x3b] = *--sp; pc++; break;
-        case 0x3f: case 0x40: case 0x41: case 0x42: {
+        OP(0x36): OP(0x38): OP(0x3a): lv[pc[1]] = *--sp; pc += 2; break;
+        OP(0x37): OP(0x39): sp -= 2; lv[pc[1]] = sp[0]; lv[pc[1] + 1] = sp[1]; pc += 2; break;
+        OP(0x3b): OP(0x3c): OP(0x3d): OP(0x3e): lv[*pc - 0x3b] = *--sp; pc++; break;
+        OP(0x3f): OP(0x40): OP(0x41): OP(0x42): {
             int n = *pc - 0x3f; sp -= 2; lv[n] = sp[0]; lv[n + 1] = sp[1]; pc++; break;
         }
-        case 0x43: case 0x44: case 0x45: case 0x46: lv[*pc - 0x43] = *--sp; pc++; break;
-        case 0x47: case 0x48: case 0x49: case 0x4a: {
+        OP(0x43): OP(0x44): OP(0x45): OP(0x46): lv[*pc - 0x43] = *--sp; pc++; break;
+        OP(0x47): OP(0x48): OP(0x49): OP(0x4a): {
             int n = *pc - 0x47; sp -= 2; lv[n] = sp[0]; lv[n + 1] = sp[1]; pc++; break;
         }
-        case 0x4b: case 0x4c: case 0x4d: case 0x4e: lv[*pc - 0x4b] = *--sp; pc++; break;
+        OP(0x4b): OP(0x4c): OP(0x4d): OP(0x4e): lv[*pc - 0x4b] = *--sp; pc++; break;
 
-        case 0x4f: ASTORE(jint, POP_I); break;                      /* iastore */
-        case 0x50: ASTORE(jlong, POP_L); break;                     /* lastore */
-        case 0x51: ASTORE(jfloat, POP_F); break;                    /* fastore */
-        case 0x52: ASTORE(jdouble, POP_D); break;                   /* dastore */
-        case 0x53: {                                                /* aastore */
+        OP(0x4f): ASTORE(jint, POP_I); break;                      /* iastore */
+        OP(0x50): ASTORE(jlong, POP_L); break;                     /* lastore */
+        OP(0x51): ASTORE(jfloat, POP_F); break;                    /* fastore */
+        OP(0x52): ASTORE(jdouble, POP_D); break;                   /* dastore */
+        OP(0x53): {                                                /* aastore */
             Object *v = POP_R();
             jint    i = POP_I();
             Object *a = POP_R();
@@ -589,45 +654,45 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc++;
             break;
         }
-        case 0x54: {                                                /* bastore */
+        OP(0x54): {                                                /* bastore */
             jint v = POP_I(); jint i = POP_I(); Object *a = POP_R();
             ARRAY_CHECK(a, i);
             ARRAY_DATA(a, jbyte)[i] = (jbyte)(a->cls->elem_type == 'Z' ? (v & 1) : v);
             pc++;
             break;
         }
-        case 0x55: ASTORE(jchar, POP_I); break;                     /* castore */
-        case 0x56: ASTORE(jshort, POP_I); break;                    /* sastore */
+        OP(0x55): ASTORE(jchar, POP_I); break;                     /* castore */
+        OP(0x56): ASTORE(jshort, POP_I); break;                    /* sastore */
 
         /* Stack */
-        case 0x57: sp--; pc++; break;                               /* pop */
-        case 0x58: sp -= 2; pc++; break;                            /* pop2 */
-        case 0x59: sp[0] = sp[-1]; sp++; pc++; break;               /* dup */
-        case 0x5a: {                                                /* dup_x1 */
+        OP(0x57): sp--; pc++; break;                               /* pop */
+        OP(0x58): sp -= 2; pc++; break;                            /* pop2 */
+        OP(0x59): sp[0] = sp[-1]; sp++; pc++; break;               /* dup */
+        OP(0x5a): {                                                /* dup_x1 */
             Slot a = sp[-1], b = sp[-2];
             sp[-2] = a; sp[-1] = b; sp[0] = a; sp++; pc++; break;
         }
-        case 0x5b: {                                                /* dup_x2 */
+        OP(0x5b): {                                                /* dup_x2 */
             Slot a = sp[-1], b = sp[-2], c = sp[-3];
             sp[-3] = a; sp[-2] = c; sp[-1] = b; sp[0] = a; sp++; pc++; break;
         }
-        case 0x5c: sp[0] = sp[-2]; sp[1] = sp[-1]; sp += 2; pc++; break;   /* dup2 */
-        case 0x5d: {                                                /* dup2_x1 */
+        OP(0x5c): sp[0] = sp[-2]; sp[1] = sp[-1]; sp += 2; pc++; break;   /* dup2 */
+        OP(0x5d): {                                                /* dup2_x1 */
             Slot a = sp[-1], b = sp[-2], c = sp[-3];
             sp[-3] = b; sp[-2] = a; sp[-1] = c; sp[0] = b; sp[1] = a; sp += 2; pc++; break;
         }
-        case 0x5e: {                                                /* dup2_x2 */
+        OP(0x5e): {                                                /* dup2_x2 */
             Slot a = sp[-1], b = sp[-2], c = sp[-3], d = sp[-4];
             sp[-4] = b; sp[-3] = a; sp[-2] = d; sp[-1] = c; sp[0] = b; sp[1] = a;
             sp += 2; pc++; break;
         }
-        case 0x5f: { Slot a = sp[-1]; sp[-1] = sp[-2]; sp[-2] = a; pc++; break; }  /* swap */
+        OP(0x5f): { Slot a = sp[-1]; sp[-1] = sp[-2]; sp[-2] = a; pc++; break; }  /* swap */
 
         /* Integer arithmetic */
-        case 0x60: { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i + (uint32_t)b); pc++; break; }
-        case 0x64: { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i - (uint32_t)b); pc++; break; }
-        case 0x68: { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i * (uint32_t)b); pc++; break; }
-        case 0x6c: {                                                /* idiv */
+        OP(0x60): { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i + (uint32_t)b); pc++; break; }
+        OP(0x64): { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i - (uint32_t)b); pc++; break; }
+        OP(0x68): { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i * (uint32_t)b); pc++; break; }
+        OP(0x6c): {                                                /* idiv */
             jint b = POP_I();
             if (b == 0) { sp++; THROW("java/lang/ArithmeticException", "/ by zero"); }
             jint a = sp[-1].i;
@@ -635,93 +700,93 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc++;
             break;
         }
-        case 0x70: {                                                /* irem */
+        OP(0x70): {                                                /* irem */
             jint b = POP_I();
             if (b == 0) { sp++; THROW("java/lang/ArithmeticException", "/ by zero"); }
             sp[-1].i = b == -1 ? 0 : sp[-1].i % b;
             pc++;
             break;
         }
-        case 0x74: sp[-1].i = (jint)(0u - (uint32_t)sp[-1].i); pc++; break;
-        case 0x78: { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i << (b & 31)); pc++; break; }
-        case 0x7a: { jint b = POP_I(); sp[-1].i = sp[-1].i >> (b & 31); pc++; break; }
-        case 0x7c: { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i >> (b & 31)); pc++; break; }
-        case 0x7e: { jint b = POP_I(); sp[-1].i &= b; pc++; break; }
-        case 0x80: { jint b = POP_I(); sp[-1].i |= b; pc++; break; }
-        case 0x82: { jint b = POP_I(); sp[-1].i ^= b; pc++; break; }
+        OP(0x74): sp[-1].i = (jint)(0u - (uint32_t)sp[-1].i); pc++; break;
+        OP(0x78): { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i << (b & 31)); pc++; break; }
+        OP(0x7a): { jint b = POP_I(); sp[-1].i = sp[-1].i >> (b & 31); pc++; break; }
+        OP(0x7c): { jint b = POP_I(); sp[-1].i = (jint)((uint32_t)sp[-1].i >> (b & 31)); pc++; break; }
+        OP(0x7e): { jint b = POP_I(); sp[-1].i &= b; pc++; break; }
+        OP(0x80): { jint b = POP_I(); sp[-1].i |= b; pc++; break; }
+        OP(0x82): { jint b = POP_I(); sp[-1].i ^= b; pc++; break; }
 
         /* Long arithmetic */
-        case 0x61: { jlong b = POP_L(), a = POP_L(); PUSH_L((jlong)((uint64_t)a + (uint64_t)b)); pc++; break; }
-        case 0x65: { jlong b = POP_L(), a = POP_L(); PUSH_L((jlong)((uint64_t)a - (uint64_t)b)); pc++; break; }
-        case 0x69: { jlong b = POP_L(), a = POP_L(); PUSH_L((jlong)((uint64_t)a * (uint64_t)b)); pc++; break; }
-        case 0x6d: {                                                /* ldiv */
+        OP(0x61): { jlong b = POP_L(), a = POP_L(); PUSH_L((jlong)((uint64_t)a + (uint64_t)b)); pc++; break; }
+        OP(0x65): { jlong b = POP_L(), a = POP_L(); PUSH_L((jlong)((uint64_t)a - (uint64_t)b)); pc++; break; }
+        OP(0x69): { jlong b = POP_L(), a = POP_L(); PUSH_L((jlong)((uint64_t)a * (uint64_t)b)); pc++; break; }
+        OP(0x6d): {                                                /* ldiv */
             jlong b = POP_L(), a = POP_L();
             if (b == 0) { sp += 4; THROW("java/lang/ArithmeticException", "/ by zero"); }
             PUSH_L((a == INT64_MIN && b == -1) ? a : a / b);
             pc++;
             break;
         }
-        case 0x71: {                                                /* lrem */
+        OP(0x71): {                                                /* lrem */
             jlong b = POP_L(), a = POP_L();
             if (b == 0) { sp += 4; THROW("java/lang/ArithmeticException", "/ by zero"); }
             PUSH_L(b == -1 ? 0 : a % b);
             pc++;
             break;
         }
-        case 0x75: { jlong a = POP_L(); PUSH_L((jlong)(0u - (uint64_t)a)); pc++; break; }
-        case 0x79: { jint s = POP_I(); jlong a = POP_L(); PUSH_L((jlong)((uint64_t)a << (s & 63))); pc++; break; }
-        case 0x7b: { jint s = POP_I(); jlong a = POP_L(); PUSH_L(a >> (s & 63)); pc++; break; }
-        case 0x7d: { jint s = POP_I(); jlong a = POP_L(); PUSH_L((jlong)((uint64_t)a >> (s & 63))); pc++; break; }
-        case 0x7f: { jlong b = POP_L(), a = POP_L(); PUSH_L(a & b); pc++; break; }
-        case 0x81: { jlong b = POP_L(), a = POP_L(); PUSH_L(a | b); pc++; break; }
-        case 0x83: { jlong b = POP_L(), a = POP_L(); PUSH_L(a ^ b); pc++; break; }
+        OP(0x75): { jlong a = POP_L(); PUSH_L((jlong)(0u - (uint64_t)a)); pc++; break; }
+        OP(0x79): { jint s = POP_I(); jlong a = POP_L(); PUSH_L((jlong)((uint64_t)a << (s & 63))); pc++; break; }
+        OP(0x7b): { jint s = POP_I(); jlong a = POP_L(); PUSH_L(a >> (s & 63)); pc++; break; }
+        OP(0x7d): { jint s = POP_I(); jlong a = POP_L(); PUSH_L((jlong)((uint64_t)a >> (s & 63))); pc++; break; }
+        OP(0x7f): { jlong b = POP_L(), a = POP_L(); PUSH_L(a & b); pc++; break; }
+        OP(0x81): { jlong b = POP_L(), a = POP_L(); PUSH_L(a | b); pc++; break; }
+        OP(0x83): { jlong b = POP_L(), a = POP_L(); PUSH_L(a ^ b); pc++; break; }
 
         /* Float / double arithmetic */
-        case 0x62: { jfloat b = POP_F(); sp[-1].f += b; pc++; break; }
-        case 0x66: { jfloat b = POP_F(); sp[-1].f -= b; pc++; break; }
-        case 0x6a: { jfloat b = POP_F(); sp[-1].f *= b; pc++; break; }
-        case 0x6e: { jfloat b = POP_F(); sp[-1].f /= b; pc++; break; }
-        case 0x72: { jfloat b = POP_F(); sp[-1].f = fmodf(sp[-1].f, b); pc++; break; }
-        case 0x76: sp[-1].f = -sp[-1].f; pc++; break;
-        case 0x63: { jdouble b = POP_D(), a = POP_D(); PUSH_D(a + b); pc++; break; }
-        case 0x67: { jdouble b = POP_D(), a = POP_D(); PUSH_D(a - b); pc++; break; }
-        case 0x6b: { jdouble b = POP_D(), a = POP_D(); PUSH_D(a * b); pc++; break; }
-        case 0x6f: { jdouble b = POP_D(), a = POP_D(); PUSH_D(a / b); pc++; break; }
-        case 0x73: { jdouble b = POP_D(), a = POP_D(); PUSH_D(fmod(a, b)); pc++; break; }
-        case 0x77: { jdouble a = POP_D(); PUSH_D(-a); pc++; break; }
+        OP(0x62): { jfloat b = POP_F(); sp[-1].f += b; pc++; break; }
+        OP(0x66): { jfloat b = POP_F(); sp[-1].f -= b; pc++; break; }
+        OP(0x6a): { jfloat b = POP_F(); sp[-1].f *= b; pc++; break; }
+        OP(0x6e): { jfloat b = POP_F(); sp[-1].f /= b; pc++; break; }
+        OP(0x72): { jfloat b = POP_F(); sp[-1].f = fmodf(sp[-1].f, b); pc++; break; }
+        OP(0x76): sp[-1].f = -sp[-1].f; pc++; break;
+        OP(0x63): { jdouble b = POP_D(), a = POP_D(); PUSH_D(a + b); pc++; break; }
+        OP(0x67): { jdouble b = POP_D(), a = POP_D(); PUSH_D(a - b); pc++; break; }
+        OP(0x6b): { jdouble b = POP_D(), a = POP_D(); PUSH_D(a * b); pc++; break; }
+        OP(0x6f): { jdouble b = POP_D(), a = POP_D(); PUSH_D(a / b); pc++; break; }
+        OP(0x73): { jdouble b = POP_D(), a = POP_D(); PUSH_D(fmod(a, b)); pc++; break; }
+        OP(0x77): { jdouble a = POP_D(); PUSH_D(-a); pc++; break; }
 
-        case 0x84: {                                                /* iinc */
+        OP(0x84): {                                                /* iinc */
             lv[pc[1]].i = (jint)((uint32_t)lv[pc[1]].i + (uint32_t)(jint)(jbyte)pc[2]);
             pc += 3;
             break;
         }
 
         /* Conversions */
-        case 0x85: { jint a = POP_I(); PUSH_L(a); pc++; break; }               /* i2l */
-        case 0x86: sp[-1].f = (jfloat)sp[-1].i; pc++; break;                   /* i2f */
-        case 0x87: { jint a = POP_I(); PUSH_D(a); pc++; break; }               /* i2d */
-        case 0x88: { jlong a = POP_L(); PUSH_I((jint)a); pc++; break; }        /* l2i */
-        case 0x89: { jlong a = POP_L(); PUSH_F((jfloat)a); pc++; break; }      /* l2f */
-        case 0x8a: { jlong a = POP_L(); PUSH_D((jdouble)a); pc++; break; }     /* l2d */
-        case 0x8b: sp[-1].i = f2i(sp[-1].f); pc++; break;                      /* f2i */
-        case 0x8c: { jfloat a = POP_F(); PUSH_L(f2l(a)); pc++; break; }        /* f2l */
-        case 0x8d: { jfloat a = POP_F(); PUSH_D(a); pc++; break; }             /* f2d */
-        case 0x8e: { jdouble a = POP_D(); PUSH_I(d2i(a)); pc++; break; }       /* d2i */
-        case 0x8f: { jdouble a = POP_D(); PUSH_L(d2l(a)); pc++; break; }       /* d2l */
-        case 0x90: { jdouble a = POP_D(); PUSH_F((jfloat)a); pc++; break; }    /* d2f */
-        case 0x91: sp[-1].i = (jbyte)sp[-1].i; pc++; break;                    /* i2b */
-        case 0x92: sp[-1].i = (jchar)sp[-1].i; pc++; break;                    /* i2c */
-        case 0x93: sp[-1].i = (jshort)sp[-1].i; pc++; break;                   /* i2s */
+        OP(0x85): { jint a = POP_I(); PUSH_L(a); pc++; break; }               /* i2l */
+        OP(0x86): sp[-1].f = (jfloat)sp[-1].i; pc++; break;                   /* i2f */
+        OP(0x87): { jint a = POP_I(); PUSH_D(a); pc++; break; }               /* i2d */
+        OP(0x88): { jlong a = POP_L(); PUSH_I((jint)a); pc++; break; }        /* l2i */
+        OP(0x89): { jlong a = POP_L(); PUSH_F((jfloat)a); pc++; break; }      /* l2f */
+        OP(0x8a): { jlong a = POP_L(); PUSH_D((jdouble)a); pc++; break; }     /* l2d */
+        OP(0x8b): sp[-1].i = f2i(sp[-1].f); pc++; break;                      /* f2i */
+        OP(0x8c): { jfloat a = POP_F(); PUSH_L(f2l(a)); pc++; break; }        /* f2l */
+        OP(0x8d): { jfloat a = POP_F(); PUSH_D(a); pc++; break; }             /* f2d */
+        OP(0x8e): { jdouble a = POP_D(); PUSH_I(d2i(a)); pc++; break; }       /* d2i */
+        OP(0x8f): { jdouble a = POP_D(); PUSH_L(d2l(a)); pc++; break; }       /* d2l */
+        OP(0x90): { jdouble a = POP_D(); PUSH_F((jfloat)a); pc++; break; }    /* d2f */
+        OP(0x91): sp[-1].i = (jbyte)sp[-1].i; pc++; break;                    /* i2b */
+        OP(0x92): sp[-1].i = (jchar)sp[-1].i; pc++; break;                    /* i2c */
+        OP(0x93): sp[-1].i = (jshort)sp[-1].i; pc++; break;                   /* i2s */
 
         /* Comparisons */
-        case 0x94: { jlong b = POP_L(), a = POP_L(); PUSH_I(a < b ? -1 : a > b); pc++; break; }
-        case 0x95: case 0x96: {                                     /* fcmpl, fcmpg */
+        OP(0x94): { jlong b = POP_L(), a = POP_L(); PUSH_I(a < b ? -1 : a > b); pc++; break; }
+        OP(0x95): OP(0x96): {                                     /* fcmpl, fcmpg */
             jfloat b = POP_F(), a = POP_F();
             PUSH_I(a < b ? -1 : a > b ? 1 : a == b ? 0 : (*pc == 0x95 ? -1 : 1));
             pc++;
             break;
         }
-        case 0x97: case 0x98: {                                     /* dcmpl, dcmpg */
+        OP(0x97): OP(0x98): {                                     /* dcmpl, dcmpg */
             jdouble b = POP_D(), a = POP_D();
             PUSH_I(a < b ? -1 : a > b ? 1 : a == b ? 0 : (*pc == 0x97 ? -1 : 1));
             pc++;
@@ -729,33 +794,70 @@ NJ_HOT void interp_run(Thread *t, int budget)
         }
 
         /* Branches */
-        case 0x99: if (POP_I() == 0) BRANCH(S2(pc + 1)); pc += 3; break;
-        case 0x9a: if (POP_I() != 0) BRANCH(S2(pc + 1)); pc += 3; break;
-        case 0x9b: if (POP_I() < 0)  BRANCH(S2(pc + 1)); pc += 3; break;
-        case 0x9c: if (POP_I() >= 0) BRANCH(S2(pc + 1)); pc += 3; break;
-        case 0x9d: if (POP_I() > 0)  BRANCH(S2(pc + 1)); pc += 3; break;
-        case 0x9e: if (POP_I() <= 0) BRANCH(S2(pc + 1)); pc += 3; break;
-        case 0x9f: { jint b = POP_I(), a = POP_I(); if (a == b) BRANCH(S2(pc + 1)); pc += 3; break; }
-        case 0xa0: { jint b = POP_I(), a = POP_I(); if (a != b) BRANCH(S2(pc + 1)); pc += 3; break; }
-        case 0xa1: { jint b = POP_I(), a = POP_I(); if (a < b)  BRANCH(S2(pc + 1)); pc += 3; break; }
-        case 0xa2: { jint b = POP_I(), a = POP_I(); if (a >= b) BRANCH(S2(pc + 1)); pc += 3; break; }
-        case 0xa3: { jint b = POP_I(), a = POP_I(); if (a > b)  BRANCH(S2(pc + 1)); pc += 3; break; }
-        case 0xa4: { jint b = POP_I(), a = POP_I(); if (a <= b) BRANCH(S2(pc + 1)); pc += 3; break; }
-        case 0xa5: { Object *b = POP_R(), *a = POP_R(); if (a == b) BRANCH(S2(pc + 1)); pc += 3; break; }
-        case 0xa6: { Object *b = POP_R(), *a = POP_R(); if (a != b) BRANCH(S2(pc + 1)); pc += 3; break; }
-        case 0xa7: BRANCH(S2(pc + 1));                              /* goto */
-        case 0xa8:                                                  /* jsr */
+        OP(0x99): if (POP_I() == 0) BRANCH(S2(pc + 1)); pc += 3; break;
+        OP(0x9a): if (POP_I() != 0) BRANCH(S2(pc + 1)); pc += 3; break;
+        OP(0x9b): if (POP_I() < 0)  BRANCH(S2(pc + 1)); pc += 3; break;
+        OP(0x9c): if (POP_I() >= 0) BRANCH(S2(pc + 1)); pc += 3; break;
+        OP(0x9d): if (POP_I() > 0)  BRANCH(S2(pc + 1)); pc += 3; break;
+        OP(0x9e): if (POP_I() <= 0) BRANCH(S2(pc + 1)); pc += 3; break;
+        OP(0x9f): { jint b = POP_I(), a = POP_I(); if (a == b) BRANCH(S2(pc + 1)); pc += 3; break; }
+        OP(0xa0): { jint b = POP_I(), a = POP_I(); if (a != b) BRANCH(S2(pc + 1)); pc += 3; break; }
+        OP(0xa1): { jint b = POP_I(), a = POP_I(); if (a < b)  BRANCH(S2(pc + 1)); pc += 3; break; }
+        OP(0xa2): { jint b = POP_I(), a = POP_I(); if (a >= b) BRANCH(S2(pc + 1)); pc += 3; break; }
+        OP(0xa3): { jint b = POP_I(), a = POP_I(); if (a > b)  BRANCH(S2(pc + 1)); pc += 3; break; }
+        OP(0xa4): { jint b = POP_I(), a = POP_I(); if (a <= b) BRANCH(S2(pc + 1)); pc += 3; break; }
+        OP(0xa5): { Object *b = POP_R(), *a = POP_R(); if (a == b) BRANCH(S2(pc + 1)); pc += 3; break; }
+        OP(0xa6): { Object *b = POP_R(), *a = POP_R(); if (a != b) BRANCH(S2(pc + 1)); pc += 3; break; }
+        OP(0xa7): BRANCH(S2(pc + 1));                             /* goto */
+        OP(0xca): {                                               /* sampling loop */
+            int offset = S2(pc + 1);
+#ifndef NJ_OPSTATS
+            if (budget > 1)
+                budget = scan_run(pc + offset, pc, lv, m->max_locals, budget - 1) + 1;
+#endif
+            BRANCH(offset);
+        }
+        /* Non-throwing local arithmetic. Use unsigned operations to retain
+         * Java wraparound; each handler leaves the original PC layout intact. */
+        OP(0xcb): PUSH_I((jint)((uint32_t)lv[pc[1]].i + lv[pc[3]].i)); pc += 5; break;
+        OP(0xcc): PUSH_I((jint)((uint32_t)lv[pc[1]].i - lv[pc[3]].i)); pc += 5; break;
+        OP(0xcd): PUSH_I((jint)((uint32_t)lv[pc[1]].i * lv[pc[3]].i)); pc += 5; break;
+        OP(0xce): *sp++ = lv[pc[1]]; *sp++ = lv[pc[3]]; pc += 4; break;
+        OP(0xcf): lv[pc[3]] = lv[pc[1]]; pc += 4; break;
+        OP(0xd0): lv[pc[6]].i = (jint)((uint32_t)lv[pc[1]].i + lv[pc[3]].i); pc += 7; break;
+        OP(0xd1): lv[pc[6]].i = (jint)((uint32_t)lv[pc[1]].i - lv[pc[3]].i); pc += 7; break;
+        OP(0xd2): PUSH_I(lv[pc[1]].i >> (pc[3] & 31)); pc += 5; break;
+        OP(0xd3): PUSH_I((jint)((uint32_t)lv[pc[1]].i << (pc[3] & 31))); pc += 5; break;
+        OP(0xd4): sp[-1].i = (jint)((uint32_t)sp[-1].i + lv[pc[1]].i); pc += 3; break;
+        OP(0xd5): sp[-1].i = (jint)((uint32_t)sp[-1].i - lv[pc[1]].i); pc += 3; break;
+        OP(0xd6): sp[-1].i = (jint)((uint32_t)sp[-1].i * lv[pc[1]].i); pc += 3; break;
+        OP(0xd7): sp[-1].i &= U2(pc + 1); pc += 4; break;
+        OP(0xd8): sp[-1].i >>= pc[1] & 31; pc += 3; break;
+        OP(0xd9): sp[-1].i = (jint)((uint32_t)sp[-1].i << (pc[1] & 31)); pc += 3; break;
+        OP(0xda): {
+            uint32_t delta = (uint32_t)lv[pc[1]].i - lv[pc[3]].i;
+            jint product = (jint)(delta * lv[pc[6]].i);
+            PUSH_I(scale_down(product, U2(pc + 9)));
+            pc += 12;
+            break;
+        }
+        OP(0xdb): sp[-1].i = scale_down(sp[-1].i, U2(pc + 1)); pc += 4; break;
+        OP(0xdc): lv[pc[1]] = *--sp; lv[pc[3]] = *--sp; pc += 4; break;
+        OP(0xdd): lv[pc[1]] = *--sp; *sp++ = lv[pc[3]]; pc += 4; break;
+        OP(0xde): sp[-1].i = (jint)((uint32_t)sp[-1].i + (jbyte)pc[1]); pc += 3; break;
+        OP(0xdf): sp[-1].i &= (jbyte)pc[1]; pc += 3; break;
+        OP(0xa8):                                                  /* jsr */
             PUSH_I((jint)(pc + 3 - m->code));
             BRANCH(S2(pc + 1));
-        case 0xa9: pc = m->code + lv[pc[1]].i; break;               /* ret */
-        case 0xc6: if (POP_R() == NULL) BRANCH(S2(pc + 1)); pc += 3; break;   /* ifnull */
-        case 0xc7: if (POP_R() != NULL) BRANCH(S2(pc + 1)); pc += 3; break;   /* ifnonnull */
-        case 0xc8: BRANCH(S4(pc + 1));                              /* goto_w */
-        case 0xc9:                                                  /* jsr_w */
+        OP(0xa9): pc = m->code + lv[pc[1]].i; break;               /* ret */
+        OP(0xc6): if (POP_R() == NULL) BRANCH(S2(pc + 1)); pc += 3; break;   /* ifnull */
+        OP(0xc7): if (POP_R() != NULL) BRANCH(S2(pc + 1)); pc += 3; break;   /* ifnonnull */
+        OP(0xc8): BRANCH(S4(pc + 1));                              /* goto_w */
+        OP(0xc9):                                                  /* jsr_w */
             PUSH_I((jint)(pc + 5 - m->code));
             BRANCH(S4(pc + 1));
 
-        case 0xaa: {                                                /* tableswitch */
+        OP(0xaa): {                                                /* tableswitch */
             const uint8_t *p = m->code + ((pc + 1 - m->code + 3) & ~3);
             jint def = S4(p), low = S4(p + 4), high = S4(p + 8);
             jint idx = POP_I();
@@ -763,7 +865,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
                 BRANCH(def);
             BRANCH(S4(p + 12 + (uint32_t)(idx - low) * 4));
         }
-        case 0xab: {                                                /* lookupswitch */
+        OP(0xab): {                                                /* lookupswitch */
             const uint8_t *p = m->code + ((pc + 1 - m->code + 3) & ~3);
             jint def = S4(p), n = S4(p + 4);
             jint key = POP_I();
@@ -781,15 +883,17 @@ NJ_HOT void interp_run(Thread *t, int budget)
         }
 
         /* Returns */
-        case 0xac: case 0xad: case 0xae: case 0xaf: case 0xb0: case 0xb1: {
+        OP(0xac): OP(0xad): OP(0xae): OP(0xaf): OP(0xb0): OP(0xb1): {
             int n = m->ret_slots;
             if (f->lock && !monitor_exit(t, f->lock))
                 THROW("java/lang/IllegalMonitorStateException", NULL);
             if (m->name == S_clinit)
                 finish_clinit(m, true);
             Slot *dst = f->locals;
-            for (int i = 0; i < n; i++)
-                dst[i] = sp[i - n];
+            if (n) {
+                dst[0] = sp[-n];
+                if (n == 2) dst[1] = sp[-1];
+            }
             int skip = f->ret_skip;
             if (--t->depth == 0) {
                 t->state = TS_TERMINATED;
@@ -802,12 +906,37 @@ NJ_HOT void interp_run(Thread *t, int budget)
         }
 
         /* Fields */
-        case 0xb2: case 0xb3: {                                     /* get/putstatic */
-            Field *fl;
-            RESOLVE(fl, field, resolve_field);
-            ENSURE_INIT(fl->cls);
-            Slot *s = &fl->cls->statics[fl->offset];
-            bool wide = fl->desc[0] == 'J' || fl->desc[0] == 'D';
+        OP(0xb2): {                                                /* getstatic */
+            CPEntry *e = &cp[U2(pc + 1)];
+            if (e->resolved == CP_STATIC_SLOT) {
+                *sp++ = *e->v.static_slot;
+                pc += 3;
+                break;
+            }
+            goto resolve_static;
+        }
+        OP(0xb3):                                                   /* putstatic */
+        resolve_static: {
+            uint16_t idx = U2(pc + 1);
+            CPEntry *e = &cp[idx];
+            Slot *s;
+            bool wide = false;
+            if (e->resolved == CP_STATIC_SLOT) {
+                s = e->v.static_slot;
+            } else {
+                SAVE_FRAME();
+                Field *fl = resolve_field(t, cls, idx);
+                if (!fl) goto exception;
+                ENSURE_INIT(fl->cls);
+                s = &fl->cls->statics[fl->offset];
+                wide = e->resolved == 2;
+                /* Recursive reads during <clinit> must still check the
+                 * initialization state until it succeeds. */
+                if (!wide && fl->cls->state == CLS_INITIALIZED) {
+                    e->v.static_slot = s;
+                    e->resolved = CP_STATIC_SLOT;
+                }
+            }
             if (*pc == 0xb2) {
                 *sp++ = s[0];
                 if (wide) *sp++ = s[1];
@@ -818,46 +947,37 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc += 3;
             break;
         }
-        case 0xb4: {                                                /* getfield */
-            Field *fl;
-#ifndef NJ_OPSTATS
-        getfield:
-#endif
-            RESOLVE(fl, field, resolve_field);
-            Object *o = sp[-1].ref;
-            NULL_CHECK(o);
-            Slot *s = &FIELDS(o)[fl->offset];
-            if (fl->desc[0] == 'J' || fl->desc[0] == 'D') {
-                sp[-1] = s[0];
-                *sp++ = s[1];
-            } else {
-                sp[-1] = s[0];
+        OP(0xb4):                                                   /* getfield */
+        OP(0xb5): {                                                 /* putfield */
+            /* Keep the hot path in the constant pool: no field metadata
+             * or descriptor loads after the first access. */
+            uint16_t idx = U2(pc + 1);
+            CPEntry *e = &cp[idx];
+            if (!e->resolved) {
+                SAVE_FRAME();
+                if (!resolve_field(t, cls, idx)) goto exception;
             }
-            pc += 3;
-            break;
-        }
-        case 0xb5: {                                                /* putfield */
-            Field *fl;
-            RESOLVE(fl, field, resolve_field);
-            if (fl->desc[0] == 'J' || fl->desc[0] == 'D') {
-                Object *o = sp[-3].ref;
+            if (*pc == 0xb4) {
+                Object *o = sp[-1].ref;
                 NULL_CHECK(o);
-                Slot *s = &FIELDS(o)[fl->offset];
-                s[0] = sp[-2];
-                s[1] = sp[-1];
-                sp -= 3;
+                Slot *s = &FIELDS(o)[e->field_offset];
+                sp[-1] = s[0];
+                if (e->resolved == 2) *sp++ = s[1];
             } else {
-                Object *o = sp[-2].ref;
+                Slot *base = sp - (e->resolved == 2 ? 3 : 2);
+                Object *o = base->ref;
                 NULL_CHECK(o);
-                FIELDS(o)[fl->offset] = sp[-1];
-                sp -= 2;
+                Slot *s = &FIELDS(o)[e->field_offset];
+                s[0] = base[1];
+                if (e->resolved == 2) s[1] = base[2];
+                sp = base;
             }
             pc += 3;
             break;
         }
 
         /* Invocation */
-        case 0xb6: case 0xb7: case 0xb8: case 0xb9: {
+        OP(0xb6): OP(0xb7): OP(0xb8): OP(0xb9): {
             uint8_t op = *pc;
             int     skip = op == 0xb9 ? 5 : 3;
             Method *rm;
@@ -919,6 +1039,12 @@ NJ_HOT void interp_run(Thread *t, int budget)
                     pc += skip;
                     break;
                 }
+                if (r == NATIVE_YIELD) {
+                    sp = args;
+                    pc += skip;
+                    SAVE_FRAME();
+                    return;
+                }
                 if (r == NATIVE_BLOCK) {
                     if (t->depth != depth0) {
                         LOAD_FRAME();
@@ -946,6 +1072,29 @@ NJ_HOT void interp_run(Thread *t, int budget)
                 goto invoke;
             }
 
+#ifndef NJ_OPSTATS
+            /* Preserve stack overflow and time-slice boundaries. A getter
+             * takes its first trip through the normal field resolver. */
+            if (tm->shortcut && budget > 0 && t->depth < t->max_frames &&
+                tm->max_locals + tm->max_stack <= t->stack_limit - args) {
+                if (tm->shortcut == CALL_GETTER) {
+                    CPEntry *e = &tm->cls->cp[U2(tm->code + 2)];
+                    if (e->resolved != 1 || !args[0].ref) goto normal_call;
+                    args[0] = FIELDS(args[0].ref)[e->field_offset];
+                } else {
+                    jint a = args[0].i;
+                    if (tm->shortcut == CALL_ABS)
+                        args[0].i = a < 0 ? (jint)(0u - (uint32_t)a) : a;
+                    else if (tm->shortcut == CALL_MAX ? a < args[1].i : a > args[1].i)
+                        args[0] = args[1];
+                }
+                budget--;
+                sp = args + 1;
+                pc += skip;
+                break;
+            }
+        normal_call:
+#endif
             if (!tm->code) {
                 SAVE_FRAME();
                 vm_throw_newf(t, "java/lang/AbstractMethodError", "%s.%s", tm->cls->name, tm->name);
@@ -959,15 +1108,20 @@ NJ_HOT void interp_run(Thread *t, int budget)
                     return;   /* blocked; the invoke runs again later */
             }
             f->sp = args;
-            if (!interp_push_frame(t, tm, args)) {
+            Frame *callee = push_frame(t, tm, args, lock, (uint8_t)skip);
+            if (!callee) {
                 f->sp = sp;
                 if (lock)
                     monitor_exit(t, lock);
                 goto exception;
             }
-            t->frames[t->depth - 1].lock = lock;
-            t->frames[t->depth - 1].ret_skip = (uint8_t)skip;
-            LOAD_FRAME();
+            f = callee;
+            m = tm;
+            lv = args;
+            sp = f->sp;
+            pc = m->code;
+            cls = m->cls;
+            cp = cls->cp;
             if (--budget < 0) {
                 SAVE_FRAME();
                 return;
@@ -976,7 +1130,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
         }
 
         /* Objects */
-        case 0xbb: {                                                /* new */
+        OP(0xbb): {                                                /* new */
             SAVE_FRAME();
             Class *c = resolve_class(t, cls, U2(pc + 1));
             if (!c) goto exception;
@@ -989,7 +1143,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc += 3;
             break;
         }
-        case 0xbc: {                                                /* newarray */
+        OP(0xbc): {                                                /* newarray */
             static const char types[12] = {0, 0, 0, 0, 'Z', 'C', 'F', 'D', 'B', 'S', 'I', 'J'};
             uint8_t at = pc[1];
             if (at < 4 || at > 11)
@@ -1001,7 +1155,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc += 2;
             break;
         }
-        case 0xbd: {                                                /* anewarray */
+        OP(0xbd): {                                                /* anewarray */
             SAVE_FRAME();
             Class *c = resolve_class(t, cls, U2(pc + 1));
             if (!c) goto exception;
@@ -1011,21 +1165,21 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc += 3;
             break;
         }
-        case 0xbe: {                                                /* arraylength */
+        OP(0xbe): {                                                /* arraylength */
             Object *a = sp[-1].ref;
             NULL_CHECK(a);
             sp[-1].i = ARRAY_LEN(a);
             pc++;
             break;
         }
-        case 0xbf: {                                                /* athrow */
+        OP(0xbf): {                                                /* athrow */
             Object *e = sp[-1].ref;
             NULL_CHECK(e);
             SAVE_FRAME();
             t->exception = e;
             goto exception;
         }
-        case 0xc0: case 0xc1: {                                     /* checkcast, instanceof */
+        OP(0xc0): OP(0xc1): {                                     /* checkcast, instanceof */
             SAVE_FRAME();
             Class *c = resolve_class(t, cls, U2(pc + 1));
             if (!c) goto exception;
@@ -1042,7 +1196,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc += 3;
             break;
         }
-        case 0xc2: {                                                /* monitorenter */
+        OP(0xc2): {                                                /* monitorenter */
             Object *o = sp[-1].ref;
             NULL_CHECK(o);
             if (!monitor_enter(t, o)) {
@@ -1053,7 +1207,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc++;
             break;
         }
-        case 0xc3: {                                                /* monitorexit */
+        OP(0xc3): {                                                /* monitorexit */
             Object *o = POP_R();
             NULL_CHECK(o);
             if (!monitor_exit(t, o))
@@ -1061,7 +1215,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc++;
             break;
         }
-        case 0xc4: {                                                /* wide */
+        OP(0xc4): {                                                /* wide */
             uint16_t idx = U2(pc + 2);
             switch (pc[1]) {
             case 0x15: case 0x17: case 0x19: *sp++ = lv[idx]; break;
@@ -1079,7 +1233,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc += 4;
             break;
         }
-        case 0xc5: {                                                /* multianewarray */
+        OP(0xc5): {                                                /* multianewarray */
             SAVE_FRAME();
             Class *c = resolve_class(t, cls, U2(pc + 1));
             if (!c) goto exception;
@@ -1098,6 +1252,11 @@ NJ_HOT void interp_run(Thread *t, int budget)
             break;
         }
 
+#undef OP
+#if defined(NJ_3DS) || defined(NJ_THREADED_DISPATCH)
+        op_0xba: /* invokedynamic is outside CLDC */
+        illegal:
+#endif
         default:
             SAVE_FRAME();
             vm_throw_newf(t, "java/lang/VerifyError", "illegal opcode 0x%02x in %s.%s",

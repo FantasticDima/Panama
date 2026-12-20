@@ -66,6 +66,7 @@ void ctr_menu_run(CtrSettings *s, const char *jar);
 void ctr_audio_init(void);
 void ctr_audio_pump(void);
 void ctr_audio_silence(void);
+void ctr_audio_exit(void);
 void ctr_audio_set_volume(int volume);
 
 /* True when the pause menu asked to leave the current MIDlet. */

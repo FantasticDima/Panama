@@ -270,8 +270,111 @@ static int draw_image(Thread *t, Slot *args, bool region)
     return NATIVE_OK;
 }
 
+typedef struct {
+    const uint8_t *alpha;
+    int start, dx, dy;
+} AlphaRegion;
+
+/* MIDP transform bits: swap axes (4), reverse source X (2) and Y (1). */
+static bool alpha_region(Slot *args, int w, int h, AlphaRegion *r)
+{
+    Surface s;
+    image_surface(args[0].ref, &s);
+    int fw = A(1), fh = A(2), frame = A(3), tr = A(4), x = A(5), y = A(6);
+    bool swap = (tr & 4) != 0;
+    if (fw <= 0 || fh <= 0 || fw > s.w || fh > s.h || frame < 0 || (unsigned)tr > 7 || x < 0 ||
+        y < 0 || x > (swap ? fh : fw) - w || y > (swap ? fw : fh) - h)
+        return false;
+    int across = s.w / fw;
+    if (frame / across >= s.h / fh) return false;
+    int u = swap ? y : x, v = swap ? x : y;
+    if (tr & 2) u = fw - 1 - u;
+    if (tr & 1) v = fh - 1 - v;
+    int du = (tr & 2) ? -1 : 1, dv = (tr & 1) ? -s.w : s.w;
+    r->alpha = s.alpha;
+    r->start = ((frame / across) * fh + v) * s.w + (frame % across) * fw + u;
+    r->dx = swap ? dv : du;
+    r->dy = swap ? du : dv;
+    return true;
+}
+
+static int sprite_overlap(Thread *t, Slot *args, Slot *ret)
+{
+    AlphaRegion a, b;
+    int w = A(14), h = A(15);
+    ret->i = 0;
+    if (!args[0].ref || !args[7].ref) {
+        NPE(t);
+        return NATIVE_OK;
+    }
+    init_fields();
+    if (w <= 0 || h <= 0 || !alpha_region(args, w, h, &a) || !alpha_region(args + 7, w, h, &b))
+        return NATIVE_OK;
+    if (!a.alpha && !b.alpha) {
+        ret->i = 1;
+        return NATIVE_OK;
+    }
+    for (int y = 0; y < h; y++) {
+        int i = a.start + y * a.dy, j = b.start + y * b.dy;
+        for (int x = 0; x < w; x++, i += a.dx, j += b.dx) {
+            if ((!a.alpha || a.alpha[i]) && (!b.alpha || b.alpha[j])) {
+                ret->i = 1;
+                return NATIVE_OK;
+            }
+        }
+    }
+    return NATIVE_OK;
+}
+
 static int G_drawImage(Thread *t, Slot *args, Slot *ret) { return draw_image(t, args, false); }
 static int G_drawRegion(Thread *t, Slot *args, Slot *ret) { return draw_image(t, args, true); }
+
+/* Resolve the atlas and clip once for the whole layer. Only the initial
+ * visible row and column need division, even with a scrolled origin. */
+static int paint_tiles(Thread *t, Slot *args, Slot *ret)
+{
+    Object *cells = args[2].ref, *animated = args[3].ref;
+    if (!args[0].ref || !args[1].ref || !cells || !animated) {
+        NPE(t);
+        return NATIVE_OK;
+    }
+    G_BEGIN();
+    Surface src;
+    image_surface(args[1].ref, &src);
+    int cols = A(4), tw = A(5), th = A(6);
+    if (cols < 1 || tw < 1 || th < 1 || src.w % tw || src.h % th || ARRAY_LEN(cells) % cols)
+        goto invalid;
+    int rows = ARRAY_LEN(cells) / cols, across = src.w / tw, total = across * (src.h / th);
+    int32_t *map = ARRAY_DATA(cells, int32_t), *frames = ARRAY_DATA(animated, int32_t);
+    int64_t left = (int64_t)A(7) + x.tx, top = (int64_t)A(8) + x.ty;
+    if (left >= x.c.x2 || top >= x.c.y2 || left + (int64_t)cols * tw <= x.c.x1 ||
+        top + (int64_t)rows * th <= x.c.y1)
+        return NATIVE_OK;
+    int first = left < x.c.x1 ? (int)((x.c.x1 - left) / tw) : 0;
+    int row = top < x.c.y1 ? (int)((x.c.y1 - top) / th) : 0;
+    int dx = (int)(left + (int64_t)first * tw), dy = (int)(top + (int64_t)row * th);
+    for (; row < rows && dy < x.c.y2; row++, dy += th) {
+        int px = dx;
+        const int32_t *line = map + row * cols;
+        for (int col = first; col < cols && px < x.c.x2; col++, px += tw) {
+            int tile = line[col];
+            if (tile < 0) {
+                int index = -(tile + 1);
+                if (index >= ARRAY_LEN(animated)) goto invalid;
+                tile = frames[index];
+            }
+            if (!tile) continue;
+            if (tile < 1 || tile > total || src.px == x.s.px) goto invalid;
+            int sy = (tile - 1) / across;
+            gfx_blit(&x.s, &x.c, &src, (tile - 1 - sy * across) * tw, sy * th, tw, th, TRANS_NONE,
+                     px, dy);
+        }
+    }
+    return NATIVE_OK;
+invalid:
+    vm_throw_new(t, "java/lang/IllegalArgumentException", "invalid tile layer");
+    return NATIVE_OK;
+}
 
 /* copyArea0(int sx, int sy, int w, int h, int dx, int dy): untranslated
  * absolute source, translated destination handled in Java. */
@@ -284,6 +387,63 @@ static int G_copyArea0(Thread *t, Slot *args, Slot *ret)
         return NATIVE_OK;
     }
     gfx_blit(&x.s, &x.c, &x.s, sx, sy, w, h, TRANS_NONE, A(5) + x.tx, A(6) + x.ty);
+    return NATIVE_OK;
+}
+
+/* Nokia DirectGraphics: walk the clipped destination in display order.
+ * The source stride may be negative; never materialize a rotated image. */
+static int draw_block(Thread *t, Slot *args, Slot *ret)
+{
+    G_BEGIN();
+    Object *ints = args[1].ref, *pixels = ints ? ints : args[2].ref;
+    int off = A(3), scan = A(4), w = A(7), h = A(8), tr = A(9), format = A(10);
+    bool alpha = A(11) != 0, swap = (tr & 4) != 0;
+    if (!pixels || w <= 0 || h <= 0) return NATIVE_OK;
+    int64_t end = off + (int64_t)(h - 1) * scan;
+    if (off < 0 || end < 0 || off > ARRAY_LEN(pixels) - w || end > ARRAY_LEN(pixels) - w) {
+        vm_throw_new(t, "java/lang/ArrayIndexOutOfBoundsException", NULL);
+        return NATIVE_OK;
+    }
+    int64_t left = (int64_t)A(5) + x.tx, top = (int64_t)A(6) + x.ty;
+    int64_t right = left + (swap ? h : w), bottom = top + (swap ? w : h);
+    if (left >= x.c.x2 || top >= x.c.y2 || right <= x.c.x1 || bottom <= x.c.y1) return NATIVE_OK;
+    int x1 = left < x.c.x1 ? x.c.x1 : (int)left;
+    int y1 = top < x.c.y1 ? x.c.y1 : (int)top;
+    int x2 = right > x.c.x2 ? x.c.x2 : (int)right;
+    int y2 = bottom > x.c.y2 ? x.c.y2 : (int)bottom;
+    int dx = (int)(x1 - left), dy = (int)(y1 - top);
+    int u = swap ? dy : dx, v = swap ? dx : dy;
+    if (tr & 2) u = w - 1 - u;
+    if (tr & 1) v = h - 1 - v;
+    unsigned du = (tr & 2) ? -1u : 1u, dv = (tr & 1) ? 0u - scan : (unsigned)scan;
+    unsigned row = off + v * scan + u, step = swap ? dv : du;
+    for (int y = y1; y < y2; y++, row += swap ? du : dv) {
+        uint16_t *out = x.s.px + y * x.s.w + x1;
+        unsigned i = row;
+        for (int col = x1; col < x2; col++, i += step, out++) {
+            unsigned a = 255;
+            uint16_t color;
+            if (ints) {
+                uint32_t p = ARRAY_DATA(pixels, uint32_t)[i];
+                if (alpha) a = p >> 24;
+                color = gfx_pack(p);
+            } else {
+                unsigned p = ARRAY_DATA(pixels, uint16_t)[i];
+                if (format == 4444 || format == 444) {
+                    if (alpha) a = (p >> 12) * 17;
+                    color = gfx_pack(((p & 0xf00) << 8 | (p & 0xf0) << 4 | (p & 15)) * 17);
+                } else {
+                    if (alpha && !(p & 0x8000)) continue;
+                    if (format == 565) p = ((p >> 1) & 0x7fe0) | (p & 31);
+                    color = gfx_channels((p >> 10) & 31, (p >> 5) & 31, p & 31);
+                }
+            }
+            if (a == 255)
+                *out = color;
+            else if (a)
+                *out = gfx_blend(*out, color, a);
+        }
+    }
     return NATIVE_OK;
 }
 
@@ -592,7 +752,9 @@ static int Screen_present(Thread *t, Slot *args, Slot *ret)
     }
     image_surface(args[0].ref, &s);
     pal_present(s.px, s.w, s.h);
-    return NATIVE_OK;
+    /* Native drawing doesn't consume the bytecode budget. A repaint loop
+     * can otherwise present dozens of frames between input polls. */
+    return NATIVE_YIELD;
 }
 
 /* static void softLabels(String left, String right) */
@@ -635,6 +797,28 @@ static int M3G_section(Thread *t, Slot *args, Slot *ret)
         if (adler32_bytes(dest,n)!=zsum) return NATIVE_OK;
     }
     ret->i=1;
+    return NATIVE_OK;
+}
+
+static int M3G_multiply(Thread *t, Slot *args, Slot *ret)
+{
+    Object *left = args[0].ref, *right = args[1].ref;
+    if (!left || !right) { NPE(t); return NATIVE_OK; }
+    if (ARRAY_LEN(left) < 16 || ARRAY_LEN(right) < 16)
+        vm_throw_new(t, "java/lang/IllegalArgumentException", "short matrix");
+    else
+        gfx_multiply(ARRAY_DATA(left, float), ARRAY_DATA(right, float));
+    return NATIVE_OK;
+}
+
+static int M3G_inverse(Thread *t, Slot *args, Slot *ret)
+{
+    Object *matrix = args[0].ref;
+    if (!matrix) { NPE(t); return NATIVE_OK; }
+    if (ARRAY_LEN(matrix) < 16)
+        vm_throw_new(t, "java/lang/IllegalArgumentException", "short matrix");
+    else if (!gfx_inverse(ARRAY_DATA(matrix, float)))
+        vm_throw_new(t, "java/lang/ArithmeticException", NULL);
     return NATIVE_OK;
 }
 
@@ -698,6 +882,13 @@ invalid:
 #define FONT "javax/microedition/lcdui/Font"
 
 static const NativeEntry lcdui_natives[] = {
+    {"javax/microedition/m3g/Transform", "multiply", "([F[F)V", M3G_multiply},
+    {"javax/microedition/m3g/Transform", "inverse", "([F)V", M3G_inverse},
+    {"com/nokia/mid/ui/DirectGraphicsImpl", "drawBlock", "(L" G ";[I[SIIIIIIIIZ)V", draw_block},
+    {"javax/microedition/lcdui/game/Sprite", "overlap",
+     "(L" IMG ";IIIIIIL" IMG ";IIIIIIII)Z", sprite_overlap},
+    {"javax/microedition/lcdui/game/TiledLayer", "paintTiles",
+     "(Ljavax/microedition/lcdui/Graphics;Ljavax/microedition/lcdui/Image;[I[IIIIII)V", paint_tiles},
     {"javax/microedition/m3g/Loader", "section", "([BII[B)Z", M3G_section},
     {"javax/microedition/m3g/Graphics3D", "transform", "([F[I[F[F[F[F[F[S[S[S[S)V", M3G_transform},
     {"javax/microedition/m3g/Graphics3D", "raster", "(Ljavax/microedition/lcdui/Graphics;[I[F[I[S[I[F)V", M3G_raster},

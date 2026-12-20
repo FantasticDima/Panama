@@ -23,6 +23,7 @@ typedef struct HostConfig {
 } HostConfig;
 
 extern HostConfig host;
+void host_restart_input(int64_t start_ms);
 
 bool host_write_screenshot(const char *path);
 

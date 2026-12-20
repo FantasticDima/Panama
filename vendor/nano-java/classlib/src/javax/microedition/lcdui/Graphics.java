@@ -3,8 +3,8 @@ package javax.microedition.lcdui;
 /*
  * Drawing state lives in plain fields that the natives read directly:
  * translation (tx, ty), the clip in absolute target coordinates (cx1..cy2,
- * exclusive), the current color as RGB and as a packed pixel (15-bit
- * color, red in the low bits, bit 15 set).
+ * exclusive), the current color as RGB and as a pixel packed in the
+ * platform's framebuffer format (five significant bits per channel).
  */
 public class Graphics {
     public static final int HCENTER = 1;

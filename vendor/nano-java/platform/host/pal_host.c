@@ -17,6 +17,7 @@ HostConfig host;
 static uint16_t *frame;
 static int       frame_w, frame_h;
 static int       script_pos;
+static int64_t   script_start;
 static int64_t   t0 = -1;
 
 static int64_t now_raw(void)
@@ -46,9 +47,15 @@ void pal_console_write(const char *s, int len)
     fflush(stdout);
 }
 
+void host_restart_input(int64_t start_ms)
+{
+    script_start = start_ms;
+    script_pos = 0;
+}
+
 bool pal_poll_event(NjEvent *ev)
 {
-    if (script_pos < host.n_script && host.script[script_pos].at_ms <= pal_time_ms()) {
+    if (script_pos < host.n_script && host.script[script_pos].at_ms <= pal_time_ms()-script_start) {
         *ev = host.script[script_pos].ev;
         script_pos++;
         return true;
@@ -60,8 +67,8 @@ void pal_wait(int64_t until_ms)
 {
     int64_t now = pal_time_ms();
     int64_t limit = now + 20;
-    if (script_pos < host.n_script && host.script[script_pos].at_ms < limit)
-        limit = host.script[script_pos].at_ms;
+    if (script_pos < host.n_script && host.script[script_pos].at_ms < limit-script_start)
+        limit = script_start+host.script[script_pos].at_ms;
     if (until_ms >= 0 && until_ms < limit)
         limit = until_ms;
     if (limit <= now)

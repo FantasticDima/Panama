@@ -255,13 +255,17 @@ int main(int argc, char **argv)
     }
     if (ends_with(jar ? jar : "", ".jad"))
         jar = load_jad_path(jar);
+    int64_t duration = run_ms;
     for (int run = 0; run < runs; run++) {
-        if (run > 0) {
-            vm_shutdown();
-            midp_shutdown();
-            run_ms += pal_time_ms();
-        }
+        int64_t start = pal_time_ms();
+        host_restart_input(start);
+        if (duration >= 0) run_ms = start + duration;
         code = run_once(&opt, classlib, cp, main_class, jar, midlet, argc, argv, first_arg);
+        if (code == 0 && vm.uncaught) code = 1;
+        vm_poll_hook = NULL;
+        midp_shutdown();
+        vm_shutdown();
+        if (code) break;
     }
     if (getenv("NANOJAVA_STATS")) {
         int64_t ms = pal_time_ms();
@@ -272,7 +276,5 @@ int main(int argc, char **argv)
     host_audio_close();
     if (screenshot && !host_write_screenshot(screenshot))
         fprintf(stderr, "nanojava: no frame to save\n");
-    if (code == 0 && vm.uncaught)
-        code = 1;
     return code;
 }

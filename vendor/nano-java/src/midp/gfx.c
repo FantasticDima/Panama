@@ -31,6 +31,9 @@ void gfx_fill_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16
 
 void gfx_line(Surface *s, const Clip *c, int x1, int y1, int x2, int y2, uint16_t color, bool dotted)
 {
+    if ((x1 < c->x1 && x2 < c->x1) || (x1 >= c->x2 && x2 >= c->x2) ||
+        (y1 < c->y1 && y2 < c->y1) || (y1 >= c->y2 && y2 >= c->y2))
+        return;
     if (y1 == y2 && !dotted) {
         if (x1 > x2) { int t = x1; x1 = x2; x2 = t; }
         gfx_fill_rect(s, c, x1, y1, x2 - x1 + 1, 1, color);
@@ -43,6 +46,27 @@ void gfx_line(Surface *s, const Clip *c, int x1, int y1, int x2, int y2, uint16_
     }
     int dx = abs(x2 - x1), sx = x1 < x2 ? 1 : -1;
     int dy = -abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
+    if (!dotted && x1 >= c->x1 && x1 < c->x2 && x2 >= c->x1 && x2 < c->x2 &&
+        y1 >= c->y1 && y1 < c->y2 && y2 >= c->y1 && y2 < c->y2) {
+        /* Both endpoints are inside. Walk the major axis with one
+         * half-step error accumulator, taking ties toward the endpoint. */
+        int major = dx >= -dy ? dx : -dy, minor = dx >= -dy ? -dy : dx;
+        int step = dx >= -dy ? sx : sy * s->w;
+        int cross = dx >= -dy ? sy * s->w : sx;
+        int error = major / 2;
+        uint16_t *pixel = s->px + y1 * s->w + x1;
+        *pixel = color;
+        for (int i = 0; i < major; i++) {
+            pixel += step;
+            error += minor;
+            if (error >= major) {
+                error -= major;
+                pixel += cross;
+            }
+            *pixel = color;
+        }
+        return;
+    }
     int err = dx + dy;
     for (int step = 0;; step++) {
         if (!dotted || (step & 2) == 0)
@@ -69,6 +93,31 @@ void gfx_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16_t co
     gfx_line(s, c, x + w, y + 1, x + w, y + h - 1, color, dotted);
 }
 
+/* Carry the fractional part between rows rather than dividing per pixel
+ * row. With dy <= 32768, any non-tie is at least 1/65536 from a half,
+ * so integer rounding agrees with the 16.16 path even on falling edges. */
+typedef struct { int x, step, error, remainder, height; } TriangleEdge;
+
+static TriangleEdge triangle_edge(int x, int y, int end_x, int end_y, int row)
+{
+    int dy = end_y - y, dx = end_x - x;
+    int step = dx / dy, rem = dx % dy;
+    if (rem < 0) { step--; rem += dy; }
+    int offset = row - y;
+    int error = dy / 2 + offset * rem;
+    return (TriangleEdge){x + offset * step + error / dy, step, error % dy, rem, dy};
+}
+
+static inline void edge_next(TriangleEdge *e)
+{
+    e->x += e->step;
+    e->error += e->remainder;
+    if (e->error >= e->height) {
+        e->error -= e->height;
+        e->x++;
+    }
+}
+
 /* Scanline triangle fill with 16.16 fixed-point edges. Pixel centers on
  * each row between the edges are filled. */
 void gfx_fill_triangle(Surface *s, const Clip *c, int x1, int y1, int x2, int y2,
@@ -87,6 +136,27 @@ void gfx_fill_triangle(Surface *s, const Clip *c, int x1, int y1, int x2, int y2
     }
     int ystart = y1 > c->y1 ? y1 : c->y1;
     int yend = y3 < c->y2 - 1 ? y3 : c->y2 - 1;
+    if (ystart > yend) return;
+    if ((unsigned)y3 - (unsigned)y1 <= 32768 &&
+        x1 == (int16_t)x1 && x2 == (int16_t)x2 && x3 == (int16_t)x3) {
+        TriangleEdge a = triangle_edge(x1, y1, x3, y3, ystart);
+        for (int y = ystart; y <= yend;) {
+            bool upper = y < y2 || y2 == y3;
+            TriangleEdge b = upper ? triangle_edge(x1, y1, x2, y2, y)
+                                   : triangle_edge(x2, y2, x3, y3, y);
+            int last = upper && y2 != y3 && yend >= y2 ? y2 - 1 : yend;
+            for (; y <= last; y++) {
+                int l = a.x < b.x ? a.x : b.x, r = a.x > b.x ? a.x : b.x;
+                if (l < c->x1) l = c->x1;
+                if (r >= c->x2) r = c->x2 - 1;
+                uint16_t *row = s->px + y * s->w;
+                for (int x = l; x <= r; x++) row[x] = color;
+                edge_next(&a);
+                edge_next(&b);
+            }
+        }
+        return;
+    }
     for (int y = ystart; y <= yend; y++) {
         /* Long edge 1-3 and the short edge on this half, in 16.16 fixed
          * point (multiplications: shifting negative values is undefined). */
@@ -213,6 +283,20 @@ void gfx_round_rect(Surface *s, const Clip *c, int x, int y, int w, int h, int a
 /* ------------------------------------------------------------------------ */
 /* Blits                                                                    */
 
+/* A scrolling tilemap issues thousands of tiny row copies. Keep common
+ * atlas widths inline; the generic overlapping copy still uses memmove. */
+static void copy_rows(uint16_t *restrict dst, int pitch, const uint16_t *restrict src,
+                      int stride, int width, int height)
+{
+    for (int y = 0; y < height; y++) {
+        uint16_t *out = dst + y * pitch;
+        const uint16_t *in = src + y * stride;
+        if (width == 8) memcpy(out, in, 8 * sizeof *in);
+        else if (width == 16) memcpy(out, in, 16 * sizeof *in);
+        else memcpy(out, in, width * sizeof *in);
+    }
+}
+
 void gfx_blit(Surface *dst, const Clip *c, const Surface *src, int sx, int sy, int w, int h,
               int transform, int dx, int dy)
 {
@@ -250,7 +334,11 @@ void gfx_blit(Surface *dst, const Clip *c, const Surface *src, int sx, int sy, i
                     (size_t)n * (y2 - y1) * 2);
             return;
         }
-        if (src == dst && dy < sy) {
+        if (src->px != dst->px) {
+            copy_rows(dst->px + y1 * dst->w + x1, dst->w,
+                      src->px + (sy + y1 - dy) * src->w + sx + (x1 - dx), src->w,
+                      n, y2 - y1);
+        } else if (dy < sy) {
             for (int y = y1; y < y2; y++)
                 memmove(dst->px + y * dst->w + x1,
                         src->px + (sy + y - dy) * src->w + sx + (x1 - dx), (size_t)n * 2);
@@ -289,7 +377,32 @@ void gfx_blit(Surface *dst, const Clip *c, const Surface *src, int sx, int sy, i
             for (int x = x1; x < x2; x++, si += step)
                 *out++ = spx[si];
         } else {
-            for (int x = x1; x < x2; x++, si += step, out++) {
+            int x = x1;
+            /* Most masked sprites have long transparent margins and opaque
+             * interiors. Load four mask bytes safely even for clipped rows. */
+            if (step == 1) {
+                for (; x <= x2 - 4; x += 4, si += 4, out += 4) {
+                    uint32_t mask;
+                    memcpy(&mask, alpha + si, sizeof mask);
+                    if (!mask) continue;
+                    if (mask == UINT32_MAX) {
+                        memcpy(out, spx + si, 4 * sizeof *out);
+                        continue;
+                    }
+                    /* A binary mask has no transitions within a byte.
+                     * Skip the blend arithmetic for sprite silhouettes. */
+                    if (!((mask ^ (mask >> 1)) & 0x7f7f7f7fu)) {
+                        if (alpha[si])   out[0] = spx[si];
+                        if (alpha[si+1]) out[1] = spx[si+1];
+                        if (alpha[si+2]) out[2] = spx[si+2];
+                        if (alpha[si+3]) out[3] = spx[si+3];
+                        continue;
+                    }
+                    for (int k = 0; k < 4; k++)
+                        out[k] = gfx_blend(out[k], spx[si+k], alpha[si+k]);
+                }
+            }
+            for (; x < x2; x++, si += step, out++) {
                 unsigned a = alpha[si];
                 if (a == 255) *out = spx[si];
                 else if (a) *out = gfx_blend(*out, spx[si], a);

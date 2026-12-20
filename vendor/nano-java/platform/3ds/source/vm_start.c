@@ -91,25 +91,23 @@ int ctr_run_vm(const char *jar, const char *jad, const char *midlet, const CtrSe
             err = "The VM failed to start.";
     }
 
+    int code = 1;
     if (err) {
         pal_console_write("[j2me-3ds] ", 11);
         pal_console_write(err, (int)strlen(err));
         pal_console_write("\n", 1);
-        ctr_session_end();
-        lan_stop();
-        vm_shutdown();
-        midp_shutdown();
-        *failed = true;
-        return 1;
+    } else {
+        vm_poll_hook = midp_poll;
+        code = vm_run();
     }
 
-    vm_poll_hook = midp_poll;
-    int code = vm_run();
     *failed = vm.uncaught || code != 0;
-    lan_stop();
-
-    vm_shutdown();
-    midp_shutdown();
+    vm_poll_hook = NULL;
+    /* Stop platform callbacks and the mixer before releasing clips and the
+     * Java heap. Failed boots and normal exits use the same teardown. */
     ctr_session_end();
+    lan_stop();
+    midp_shutdown();
+    vm_shutdown();
     return *failed ? 1 : 0;
 }

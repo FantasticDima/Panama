@@ -41,7 +41,7 @@ Use **5** on the Nokia or **A** on the 3DS to start.
 
 ## Prism
 
-To try out 3D, put [Prism.jar](https://github.com/FantasticDima/Panama/releases/download/v1.6/Prism.jar)
+To try out 3D, put [Prism.jar](https://github.com/FantasticDima/Panama/releases/latest/download/Prism.jar)
 in `sdmc:/3ds/j2me/apps/`. It loads a compressed `.m3g` scene and draws a
 spinning checkerboard cube. Press **A** to stop or restart the spin.
 The frame counter runs either way.
@@ -67,6 +67,11 @@ The touch screen starts in **keypad** mode. For touch-driven games, press
 mirrors the game so you can tap and drag directly, even when rotated.
 In the pause menu, **X** toggles rotation, **Y** toggles FPS, **A** resumes
 and **B** returns to the launcher.
+
+In v1.7, turn on FPS, resume for a few seconds, then press **SELECT**
+again to see average milliseconds per frame. **Video** covers screen output,
+**DSP** audio mixing, **Sync** display waits and **Idle** sleep time.
+**Game** is the remaining time, including Java and software drawing.
 
 <img src="docs/previews/Panama-keypad.png" width="320" alt="Phone keypad with a sample Wi-Fi connection and FPS display">
 

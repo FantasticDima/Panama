@@ -38,7 +38,8 @@ void midp_poll(void)
 #endif
     NjEvent ev;
     bool    any = false;
-    while (pal_poll_event(&ev)) {
+    while (!vm.exit_requested && pal_poll_event(&ev)) {
+        if (vm.exit_requested) return;
         if (ev.type == EV_QUIT) {
             vm.exit_requested = true;
             return;

@@ -9,6 +9,20 @@ public class MeshTest {
     }
     static void expect(boolean b){if(!b)throw new RuntimeException("mesh test failed");}
     public static void main(String[] args){
+        Transform matrix = new Transform();
+        matrix.set(new float[]{0,2,0,4, 1,0,0,3, 0,0,4,1, 0,0,0,1});
+        Transform inverse = new Transform(matrix);
+        inverse.invert();
+        matrix.postMultiply(matrix);
+        matrix.postMultiply(inverse);
+        matrix.postMultiply(inverse);
+        float[] result = new float[16];
+        matrix.get(result);
+        for (int i=0; i<16; i++) expect(result[i] == (i%5==0 ? 1 : 0));
+        matrix.postScale(1,0,1);
+        try { matrix.invert(); expect(false); } catch (ArithmeticException expected) {}
+        matrix.get(result);
+        expect(result[0]==1 && result[5]==0 && result[10]==1 && result[15]==1);
         Image image=Image.createImage(64,64);
         Graphics g=image.getGraphics();
         g.setClip(8,8,48,48);

@@ -194,9 +194,8 @@ class DirectGraphicsImpl implements DirectGraphics {
         if (width == 0 || height == 0) {
             return;
         }
-        long first = offset;
-        long last = (long) offset + (long) (height - 1) * scan + width - 1;
-        if (Math.min(first, (long) offset + (long) (height - 1) * scan) < 0 || last >= length) {
+        long end = (long) offset + (long) (height - 1) * scan;
+        if (Math.min(offset, end) < 0 || Math.max(offset, end) + width > length) {
             throw new ArrayIndexOutOfBoundsException();
         }
     }
@@ -248,47 +247,12 @@ class DirectGraphicsImpl implements DirectGraphics {
         }
         checkBlock(pixels.length, offset, scanlength, width, height);
         boolean alphaUsed = transparency && format == TYPE_INT_8888_ARGB;
-        int[] argb = new int[width * height];
-        int i = 0;
-        for (int row = 0; row < height; row++) {
-            int p = offset + row * scanlength;
-            for (int col = 0; col < width; col++) {
-                int v = pixels[p + col];
-                argb[i++] = alphaUsed ? v : v | 0xff000000;
-            }
-        }
-        blit(argb, width, height, x, y, manipulation, alphaUsed);
+        drawBlock(g, pixels, null, offset, scanlength, x, y, width, height,
+                  transform(manipulation), format, alphaUsed);
     }
 
-    private static int expand4(int v) {
-        return (v & 0xf) * 17;
-    }
-
-    private static int expand5(int v) {
-        v &= 31;
-        return (v << 3) | (v >> 2);
-    }
-
-    static int shortToARGB(int p, int format) {
-        switch (format) {
-        case TYPE_USHORT_4444_ARGB:
-            return expand4(p >> 12) << 24 | expand4(p >> 8) << 16 | expand4(p >> 4) << 8
-                    | expand4(p);
-        case TYPE_USHORT_444_RGB:
-            return 0xff000000 | expand4(p >> 8) << 16 | expand4(p >> 4) << 8 | expand4(p);
-        case TYPE_USHORT_555_RGB:
-            return 0xff000000 | expand5(p >> 10) << 16 | expand5(p >> 5) << 8 | expand5(p);
-        case TYPE_USHORT_1555_ARGB:
-            return ((p & 0x8000) != 0 ? 0xff000000 : 0) | expand5(p >> 10) << 16
-                    | expand5(p >> 5) << 8 | expand5(p);
-        case TYPE_USHORT_565_RGB: {
-            int g6 = (p >> 5) & 63;
-            return 0xff000000 | expand5(p >> 11) << 16 | ((g6 << 2) | (g6 >> 4)) << 8 | expand5(p);
-        }
-        default:
-            throw new IllegalArgumentException("unsupported format " + format);
-        }
-    }
+    private static native void drawBlock(Graphics g, int[] ints, short[] shorts, int offset,
+            int scan, int x, int y, int w, int h, int tr, int format, boolean alpha);
 
     static int argbToShort(int c, int format) {
         int a = c >>> 24;
@@ -320,16 +284,8 @@ class DirectGraphicsImpl implements DirectGraphics {
         checkBlock(pixels.length, offset, scanlength, width, height);
         boolean alphaUsed = transparency
                 && (format == TYPE_USHORT_4444_ARGB || format == TYPE_USHORT_1555_ARGB);
-        int[] argb = new int[width * height];
-        int i = 0;
-        for (int row = 0; row < height; row++) {
-            int p = offset + row * scanlength;
-            for (int col = 0; col < width; col++) {
-                int v = shortToARGB(pixels[p + col], format);
-                argb[i++] = alphaUsed ? v : v | 0xff000000;
-            }
-        }
-        blit(argb, width, height, x, y, manipulation, alphaUsed);
+        drawBlock(g, null, pixels, offset, scanlength, x, y, width, height,
+                  transform(manipulation), format, alphaUsed);
     }
 
     /* Bits per pixel of a byte format. */

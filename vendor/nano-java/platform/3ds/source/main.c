@@ -835,6 +835,7 @@ int main(int argc, char **argv)
     scan_apps();
 
     int cursor = 0, scroll = 0;
+    bool returning = false;
     int drawn_cursor = -1, drawn_scroll = -1, drawn_count = -1;
 
     while (aptMainLoop()) {
@@ -855,6 +856,12 @@ int main(int argc, char **argv)
         hidScanInput();
         u32 k = hidKeysDown();
 
+        /* A game can also exit via its own right soft key. Require a release
+         * before B can close the launcher, including on the error screen path. */
+        if (returning) {
+            k &= ~KEY_B;
+            returning = (hidKeysHeld() & KEY_B) != 0;
+        }
         if (k & KEY_B)
             break;
         if (k & KEY_START) {
@@ -908,12 +915,14 @@ int main(int argc, char **argv)
         }
         if (k & KEY_A) {
             launch(apps[cursor], &stack_base);
+            returning = true;
             drawn_cursor = -1;   /* the game may have changed the settings */
         }
     }
 
     while (app_count) free(apps[--app_count]);
     free(apps);
+    ctr_audio_exit();
     gfxExit();
     return 0;
 }

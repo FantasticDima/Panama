@@ -301,44 +301,14 @@ public class Sprite extends Layer {
         return r[0] < r[2] && r[1] < r[3];
     }
 
-    /* ARGB of the current transformed frame over the painter-coordinate
-     * area r, which must lie inside the sprite's bounds. */
-    private int[] pixels(int[] r) {
-        int f = sequence[sequenceIndex];
-        int fw = frameWidth;
-        int fh = frameHeight;
-        int[] frame = new int[fw * fh];
-        image.getRGB(frame, 0, fw, (f % framesPerRow) * fw, (f / framesPerRow) * fh, fw, fh);
-        int w = r[2] - r[0];
-        int h = r[3] - r[1];
-        int[] out = new int[w * h];
-        int i = 0;
-        for (int ly = r[1] - y; ly < r[3] - y; ly++) {
-            for (int lx = r[0] - x; lx < r[2] - x; lx++) {
-                int sx, sy;
-                switch (transform) {
-                case TRANS_MIRROR_ROT180: sx = lx; sy = fh - 1 - ly; break;
-                case TRANS_MIRROR: sx = fw - 1 - lx; sy = ly; break;
-                case TRANS_ROT180: sx = fw - 1 - lx; sy = fh - 1 - ly; break;
-                case TRANS_MIRROR_ROT270: sx = ly; sy = lx; break;
-                case TRANS_ROT90: sx = ly; sy = fh - 1 - lx; break;
-                case TRANS_ROT270: sx = fw - 1 - ly; sy = lx; break;
-                case TRANS_MIRROR_ROT90: sx = fw - 1 - ly; sy = fh - 1 - lx; break;
-                default: sx = lx; sy = ly; break;
-                }
-                out[i++] = frame[sy * fw + sx];
-            }
-        }
-        return out;
-    }
+    private static native boolean overlap(Image a, int aw, int ah, int af, int at, int ax, int ay,
+                                          Image b, int bw, int bh, int bf, int bt, int bx, int by,
+                                          int w, int h);
 
-    private static boolean overlap(int[] a, int[] b) {
-        for (int i = 0; i < a.length; i++) {
-            if ((a[i] & 0xff000000) != 0 && (b[i] & 0xff000000) != 0) {
-                return true;
-            }
-        }
-        return false;
+    private boolean overlaps(int[] r, Image other, int fw, int fh, int frame, int tr, int ox, int oy) {
+        return overlap(image, frameWidth, frameHeight, sequence[sequenceIndex], transform,
+                       r[0]-x, r[1]-y, other, fw, fh, frame, tr, r[0]-ox, r[1]-oy,
+                       r[2]-r[0], r[3]-r[1]);
     }
 
     public final boolean collidesWith(Sprite s, boolean pixelLevel) {
@@ -356,7 +326,8 @@ public class Sprite extends Layer {
         if (!intersect(r, x, y, width, height) || !intersect(r, s.x, s.y, s.width, s.height)) {
             return false;
         }
-        return overlap(pixels(r), s.pixels(r));
+        return overlaps(r, s.image, s.frameWidth, s.frameHeight, s.sequence[s.sequenceIndex],
+                        s.transform, s.x, s.y);
     }
 
     public final boolean collidesWith(TiledLayer t, boolean pixelLevel) {
@@ -376,6 +347,7 @@ public class Sprite extends Layer {
         int c2 = (r[2] - 1 - t.x) / cw;
         int r1 = (r[1] - t.y) / ch;
         int r2 = (r[3] - 1 - t.y) / ch;
+        int[] cr = pixelLevel ? new int[4] : null;
         for (int row = r1; row <= r2; row++) {
             for (int col = c1; col <= c2; col++) {
                 int tile = t.staticTileAt(col, row);
@@ -387,16 +359,11 @@ public class Sprite extends Layer {
                 }
                 int cx = t.x + col * cw;
                 int cy = t.y + row * ch;
-                int[] cr = {r[0], r[1], r[2], r[3]};
+                System.arraycopy(r, 0, cr, 0, 4);
                 if (!intersect(cr, cx, cy, cw, ch)) {
                     continue;
                 }
-                int w = cr[2] - cr[0];
-                int h = cr[3] - cr[1];
-                int[] tp = new int[w * h];
-                t.tileImage().getRGB(tp, 0, w, t.tileSourceX(tile) + cr[0] - cx,
-                        t.tileSourceY(tile) + cr[1] - cy, w, h);
-                if (overlap(pixels(cr), tp)) {
+                if (overlaps(cr, t.tileImage(), cw, ch, tile-1, TRANS_NONE, cx, cy)) {
                     return true;
                 }
             }
@@ -421,10 +388,6 @@ public class Sprite extends Layer {
         if (!intersect(r, this.x, this.y, width, height)) {
             return false;
         }
-        int w = r[2] - r[0];
-        int h = r[3] - r[1];
-        int[] ip = new int[w * h];
-        image.getRGB(ip, 0, w, r[0] - x, r[1] - y, w, h);
-        return overlap(pixels(r), ip);
+        return overlaps(r, image, image.getWidth(), image.getHeight(), 0, TRANS_NONE, x, y);
     }
 }

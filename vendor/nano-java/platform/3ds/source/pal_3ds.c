@@ -8,8 +8,7 @@
  *
  * The 3DS framebuffers are RGB565 and stored transposed: pixel (x, y) is at
  * index x * 240 + (239 - y). Both facts are what libctru's console uses, so
- * text and game frames can share the hardware without conversions beyond
- * the J2ME 15-bit color to RGB565 one.
+ * text and game frames share the same pixel format.
  */
 #include <3ds.h>
 
@@ -48,7 +47,7 @@ bool ctr_log_save(const char *reason)
 {
     FILE *file = fopen("sdmc:/3ds/j2me/last-error.txt", "wb");
     if (!file) return false;
-    bool ok = fprintf(file, "Panama 1.6\n%s\n%s\n", log_jar, reason) >= 0 &&
+    bool ok = fprintf(file, "Panama 1.7\n%s\n%s\n", log_jar, reason) >= 0 &&
               fwrite(log_buf, 1, log_len, file) == (size_t)log_len;
     return fclose(file) == 0 && ok;
 }
@@ -128,6 +127,33 @@ void ctr_console_init(void)
 /* Time                                                                     */
 
 static uint64_t paused_ms;
+static bool fps_on;
+static uint64_t audio_ticks, wait_ticks, video_ticks, idle_ticks;
+static int game_ms, video_ms, wait_ms, audio_ms, idle_ms;
+
+/* Accumulate raw ticks to keep division out of the per-frame hot path. */
+static void reset_costs(void)
+{
+    audio_ticks = wait_ticks = video_ticks = idle_ticks = 0;
+}
+
+static int average_ms(uint64_t ticks, unsigned frames)
+{
+    uint64_t unit = (uint64_t)(SYSCLOCK_ARM11 / 1000) * frames;
+    return (int)((ticks + unit/2) / unit);
+}
+
+static void measure_costs(unsigned frames, int64_t elapsed)
+{
+    video_ms = average_ms(video_ticks, frames);
+    wait_ms = average_ms(wait_ticks, frames);
+    audio_ms = average_ms(audio_ticks, frames);
+    idle_ms = average_ms(idle_ticks, frames);
+    int total = (int)((elapsed + frames/2) / frames);
+    game_ms = total - average_ms(video_ticks + wait_ticks + audio_ticks + idle_ticks, frames);
+    if (game_ms < 0) game_ms = 0;
+    reset_costs();
+}
 
 static int64_t raw_ms(void)
 {
@@ -155,7 +181,9 @@ void pal_wait(int64_t until_ms)
         return;
     }
 
+    uint64_t before = fps_on ? svcGetSystemTick() : 0;
     ctr_audio_pump();   /* keep the NDSP queue fed while the VM sleeps */
+    if (fps_on) audio_ticks += svcGetSystemTick() - before;
 
     int64_t wait = 8;   /* ms; keeps input latency and the menu responsive */
     if (until_ms >= 0) {
@@ -165,8 +193,11 @@ void pal_wait(int64_t until_ms)
         if (left < wait)
             wait = left;
     }
-    if (wait > 0)
+    if (wait > 0) {
+        before = fps_on ? svcGetSystemTick() : 0;
         svcSleepThread((s64)wait * 1000000LL);
+        if (fps_on) idle_ticks += svcGetSystemTick() - before;
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -201,21 +232,6 @@ const char *pal_data_dir(void)
 /* ------------------------------------------------------------------------ */
 /* Pixel conversion                                                         */
 
-/* J2ME frames are 15-bit RGB555 (bits 0-4 red, 5-9 green, 10-14 blue,
- * bit 15 set), see src/midp/gfx.h. RGB565 LUT, built once. */
-static uint16_t rgb_lut[32768];
-
-static void build_lut(void)
-{
-    for (int p = 0; p < 32768; p++) {
-        int r = p & 0x1f;
-        int g = (p >> 5) & 0x1f;
-        int b = (p >> 10) & 0x1f;
-        int g6 = (g << 1) | (g >> 4);
-        rgb_lut[p] = (uint16_t)((r << 11) | (g6 << 5) | b);
-    }
-}
-
 /* ------------------------------------------------------------------------ */
 /* Video                                                                    */
 
@@ -224,11 +240,11 @@ static bool         session_active;
 static int          canvas_w = 240, canvas_h = 320;
 static int          rotate;
 static int          out_w, out_h, ox, oy;
-static int         *src_x;   /* dest column -> canvas column (or row when turned) */
-static int         *src_y;   /* dest row    -> canvas row    (or column) */
-static bool         fps_on;
+/* Destination dimensions are bounded by the physical screen. No allocation
+ * or teardown is needed on rotate, FPS toggle or game switch. */
+static uint16_t     src_x[TOP_W], src_y[TOP_H];
 static bool         bottom_dirty, shrink;
-static int          tap_x[TOP_W], tap_y[TOP_H];
+static uint16_t     tap_x[TOP_W], tap_y[TOP_H];
 static int          fps_value;
 static int64_t      fps_start;
 static unsigned     fps_frames;
@@ -241,13 +257,6 @@ static void reset_input(void);
 
 int ctr_font_scale(void) { return settings.font_scale; }
 int ctr_image_scale(void) { return settings.image_scale; }
-
-static void free_tables(void)
-{
-    free(src_x);
-    free(src_y);
-    src_x = src_y = NULL;
-}
 
 /* Let the game calculate its next frame while GSP presents the last one.
  * The old front buffer isn't safe to write until the swap completes. */
@@ -274,6 +283,8 @@ void ctr_session_apply(const CtrSettings *s)
     fps_on = s->show_fps;
     fps_start = -1;
     fps_value = fps_frames = 0;
+    reset_costs();
+    game_ms = video_ms = wait_ms = audio_ms = idle_ms = 0;
     rotate = s->rotate < 0 ? (canvas_h > canvas_w) : s->rotate;
 
     int dest_w = rotate ? canvas_h : canvas_w;
@@ -312,15 +323,6 @@ void ctr_session_apply(const CtrSettings *s)
     for (int y = 0; y < mirror_h; y++)
         mirror_row[y] = y * out_h / mirror_h;
 
-    free_tables();
-    src_x = malloc(sizeof(int) * (size_t)out_w);
-    src_y = malloc(sizeof(int) * (size_t)out_h);
-    if (!src_x || !src_y) {
-        free_tables();
-        out_w = out_h = 0;
-        return;
-    }
-
     for (int dx = 0; dx < out_w; dx++) {
         src_x[dx] = (4 * dx + (shrink ? 1 : 2)) * dest_w / (4 * out_w);
         tap_x[dx] = (4 * dx + 3) * dest_w / (4 * out_w);
@@ -349,12 +351,13 @@ void ctr_session_start(const CtrSettings *s, const char *jar)
 
 void ctr_session_end(void)
 {
+    if (!session_active) return;
     session_active = false;
+    session_jar = NULL;
+    ctr_audio_silence();
     wait_for_swap();
     gfxSet3D(false);
-    ctr_audio_silence();
-    free_tables();
-    clear_top();
+    out_w = out_h = 0;
 }
 
 void pal_screen_size(int *w, int *h)
@@ -366,12 +369,13 @@ void pal_screen_size(int *w, int *h)
 static void keypad_draw(void);
 static void draw_status(UiScreen *s, int row);
 
-/* Average four RGB555 samples without carrying across channels. */
+/* Average five significant bits per channel, then restore green bit 0. */
 static inline uint16_t box4(unsigned a, unsigned b, unsigned c, unsigned d)
 {
-    unsigned rb = (a & 0x7c1f) + (b & 0x7c1f) + (c & 0x7c1f) + (d & 0x7c1f);
-    unsigned green = (a & 992) + (b & 992) + (c & 992) + (d & 992);
-    return rgb_lut[(((rb + 0x802) >> 2) & 0x7c1f) | (((green + 64) >> 2) & 992)];
+    unsigned rb = (a & 0xf81f) + (b & 0xf81f) + (c & 0xf81f) + (d & 0xf81f);
+    unsigned green = (a & 0x7c0) + (b & 0x7c0) + (c & 0x7c0) + (d & 0x7c0);
+    unsigned g = ((green + 128) >> 2) & 0x7c0;
+    return (((rb + 0x1002) >> 2) & 0xf81f) | g | ((g >> 5) & 32);
 }
 
 void pal_present(const uint16_t *px, int w, int h)
@@ -388,13 +392,13 @@ void pal_present(const uint16_t *px, int w, int h)
         canvas_w = w;
         canvas_h = h;
         ctr_session_apply(&settings);
-        if (out_w == 0)
-            return;
     }
 
+    uint64_t begin = fps_on ? svcGetSystemTick() : 0;
     ctr_audio_pump();
-
+    uint64_t mixed = fps_on ? svcGetSystemTick() : 0;
     wait_for_swap();
+    uint64_t ready = fps_on ? svcGetSystemTick() : 0;
     uint16_t *fb = (uint16_t *)gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     if (!fb)
         return;
@@ -406,7 +410,21 @@ void pal_present(const uint16_t *px, int w, int h)
         memset(fb + x * TOP_H, 0, (TOP_H - out_h - oy) * sizeof *fb);
         memset(fb + (x + 1) * TOP_H - oy, 0, oy * sizeof *fb);
     }
-    if (shrink) {
+    if (rotate && w == TOP_H && h == out_w && out_h == TOP_H) {
+        /* For a native 240-wide portrait canvas the entire active area is
+         * one reversed linear stream in the column-major top framebuffer. */
+        uint16_t *dst = fb + (ox + out_w) * TOP_H;
+        for (int i = 0; i < w*h; i += 8) {
+            uint32_t words[4];
+            memcpy(words, px + i, sizeof words);
+            dst -= 8;
+            for (int j = 0; j < 4; j++) {
+                uint32_t v = words[3-j];
+                v = (v >> 16) | (v << 16);
+                memcpy(dst + 2*j, &v, sizeof v);
+            }
+        }
+    } else if (shrink) {
         int step = rotate ? 1 : w;
         for (int x = 0; x < out_w; x++) {
             const uint16_t *a = px + (rotate ? (h - 1 - src_x[x]) * w : src_x[x]);
@@ -423,7 +441,7 @@ void pal_present(const uint16_t *px, int w, int h)
             int y = oy + dy;
             uint16_t *dst = fb + ox * TOP_H + (TOP_H - 1 - y);
             for (int dx = 0; dx < out_w; dx++)
-                dst[dx * TOP_H] = rgb_lut[src[src_x[dx]] & 0x7fff];
+                dst[dx * TOP_H] = src[src_x[dx]];
         }
     } else {
         /* Turn the canvas 90 degrees clockwise so portrait screens fill the
@@ -434,29 +452,36 @@ void pal_present(const uint16_t *px, int w, int h)
             uint16_t *dst = fb + (ox + dx + 1) * TOP_H - 1 - oy;
             if (out_h == w) {
                 for (int dy = 0; dy < out_h; dy++)
-                    dst[-dy] = rgb_lut[src[dy] & 0x7fff];
+                    dst[-dy] = src[dy];
             } else {
                 for (int dy = 0; dy < out_h; dy++)
-                    dst[-dy] = rgb_lut[src[src_y[dy]] & 0x7fff];
+                    dst[-dy] = src[src_y[dy]];
             }
         }
     }
 
+    /* Sample the last complete frame window. */
     if (fps_on) {
+        audio_ticks += mixed - begin;
+        wait_ticks += ready - mixed;
+        video_ticks += svcGetSystemTick() - ready;
         int64_t now = pal_time_ms();
         if (fps_start < 0 || now < fps_start) {
             fps_start = now;
             fps_frames = 0;
+            reset_costs();
         } else {
             fps_frames++;
         }
         if (now - fps_start >= 1000) {
             int64_t elapsed = now - fps_start;
             fps_value = (int)((fps_frames * 1000LL + elapsed / 2) / elapsed);
+            measure_costs(fps_frames, elapsed);
             fps_frames = 0;
             fps_start = now;
             keypad_draw();
         }
+        ready = svcGetSystemTick();
     }
 
     if (wifi_status != lan_status()) {
@@ -464,7 +489,10 @@ void pal_present(const uint16_t *px, int w, int h)
         keypad_draw();
     }
     uint16_t *bfb = (uint16_t *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);
-    if (bfb && settings.pointer) {
+    if (bfb && settings.pointer && mirror_w == 320 && mirror_h == TOP_H && out_w == 320) {
+        /* No status strip or resampling: both screens use the same layout. */
+        memcpy(bfb, fb + ox * TOP_H, 320 * TOP_H * sizeof *bfb);
+    } else if (bfb && settings.pointer) {
         memset(bfb, 0, 320 * 240 * sizeof *bfb);
         if (fps_on || settings.room) {
             if (bottom_dirty) {
@@ -508,7 +536,12 @@ void pal_present(const uint16_t *px, int w, int h)
         gfxScreenSwapBuffers(GFX_BOTTOM, true);
         bottom_dirty = false;
     }
-    if (settings.sync) gspWaitForVBlank();
+    if (fps_on) video_ticks += svcGetSystemTick() - ready;
+    if (settings.sync) {
+        begin = fps_on ? svcGetSystemTick() : 0;
+        gspWaitForVBlank();
+        if (fps_on) wait_ticks += svcGetSystemTick() - begin;
+    }
 }
 
 void pal_soft_labels(const char *left, const char *right)
@@ -700,7 +733,7 @@ static void pointer_release(void)
 
 static void pointer_move(int x, int y)
 {
-    if (!src_x || !src_y) return;
+    if (!out_w || !out_h) return;
     x -= mirror_x;
     y -= mirror_y;
     if (!pointing && (x < 0 || x >= mirror_w || y < 0 || y >= mirror_h)) {
@@ -779,7 +812,7 @@ static void release_all(void)
 static void menu_draw(const CtrSettings *s, bool rotated)
 {
     UiScreen *u = ui_screen(UI_BOTTOM);
-    const int w = 34, h = 16;
+    const int w = 34, h = s->show_fps ? 20 : 16;
     const int x = (u->w - w) / 2;
     const int y = (u->h - h) / 2;
 
@@ -806,6 +839,12 @@ static void menu_draw(const CtrSettings *s, bool rotated)
     ui_hline(u, x + 1, y + 12, w - 2, UI_H, UI_DIM, UI_PANEL);
     ui_printf(u, x + 2, y + 13, UI_DIM, UI_PANEL, "%dx%d  %s", s->w, s->h,
               s->rotate < 0 ? "auto rotate" : "rotate fixed");
+    if (s->show_fps) {
+        ui_printf(u, x+2, y+15, UI_ACCENT, UI_PANEL, "%d FPS   ms/frame", fps_value);
+        ui_printf(u, x+2, y+16, UI_TEXT, UI_PANEL, "Game %d  Video %d  DSP %d",
+                  game_ms, video_ms, audio_ms);
+        ui_printf(u, x+2, y+17, UI_TEXT, UI_PANEL, "Sync %d  Idle %d", wait_ms, idle_ms);
+    }
 }
 
 void ctr_menu_run(CtrSettings *s, const char *jar)
@@ -819,6 +858,11 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
     ui_present(UI_BOTTOM);
 
     for (;;) {
+        if (!aptMainLoop()) {
+            ctr_quit_session = true;
+            ctr_stop_vm();
+            return;
+        }
         gspWaitForVBlank();
         ctr_audio_pump();
         hidScanInput();
@@ -973,6 +1017,7 @@ bool pal_poll_event(NjEvent *ev)
 {
     if (session_active && q_head == q_tail)
         poll_hardware();
+    if (ctr_quit_session) return false;
     if (q_head == q_tail)
         return false;
     *ev = queue[q_head];
@@ -1022,7 +1067,6 @@ void ctr_platform_init(void)
 {
     gfxInitDefault();
     gfxSetWide(false);      /* the UI is laid out for 400x240 */
-    build_lut();
     ctr_console_init();
     ctr_storage_init();
     ctr_audio_init();

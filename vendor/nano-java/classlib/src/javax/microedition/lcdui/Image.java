@@ -4,7 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 
 /*
- * Pixels are 15-bit colors (red in the low bits) in a short[]; images with
+ * Pixels are platform-packed colors in a short[]; images with
  * transparency carry an alpha byte per pixel. Mutable images are opaque.
  */
 public class Image {

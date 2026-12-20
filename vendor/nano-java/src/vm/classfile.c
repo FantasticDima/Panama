@@ -119,6 +119,7 @@ static bool parse_code(Reader *r, Class *c, Method *m)
     memcpy(m->code, r->p, m->code_len);
     memset(m->code + m->code_len, 0, 4);
     r->p += m->code_len;
+    if (!interp_prepare(m)) return false;
 
     m->n_exc = u2(r);
     if (m->n_exc) {
