@@ -3,6 +3,8 @@
 Requires devkitARM and unicorn 2.1. SDK I/O, audio hardware, time and the
 SD file are simulated. Counts are ARM instructions, not hardware timings.
 Only run trusted local test MIDlets.
+
+Mixer regression: python test/arm_session.py vendor/nano-java/build/midlets/mix.jar --frames 1 --tone
 """
 import argparse
 from bisect import bisect_right
@@ -66,7 +68,14 @@ cpu.mem_write(NAME, b'test.jar\0')
 brk = 0x1000000
 instructions = clock = frames = menu = 0
 audio = 0x390000
-queued = set()
+queued = {}
+audio_end = 0
+stress_mix = opt.tone and opt.jar.resolve() == root/'build/midlets/mix.jar'
+# Twelve consecutive stereo buffers from MixerTest before the packed mixer.
+# Cover three trips through the ring, independent of how fast paint runs.
+tone_crc = (0xd4b81951, 0x2bb6c06d, 0x612994ed, 0x5c692c4f,
+            0xcdad80f6, 0xdfcdf052, 0xa0ee59fe, 0xce676ac5,
+            0x39a330ec, 0x7a6a4e0d, 0x8adc2143, 0xa60b9281)
 cost = Counter()
 functions = sorted((addr, name) for name, addr in symbols.items() if 0x100000 <= addr < 0x150000)
 addresses = [addr for addr, name in functions]
@@ -82,7 +91,21 @@ def block(uc, pc, size, data):
 
 
 def sdk(uc, pc, size, name):
-    global brk, clock, frames, menu, previous, heard
+    global brk, clock, frames, menu, previous, heard, audio_end, mixed
+    # libctru's ARM ndspWaveBuf has data/nsamples at 0/4 and status at 17.
+    # Advance the hardware FIFO independently of game frame presentations.
+    if opt.tone and queued:
+        now = clock + instructions / 134000
+        while queued:
+            buf = next(iter(queued))
+            if queued[buf] > now:
+                break
+            cpu.mem_write(buf + 17, b'\x03')  # NDSP_WBUF_DONE
+            del queued[buf]
+    if name == 'ctr_audio_pump':
+        # This is an observation point, not an SDK stub. Execute the real
+        # refill loop with current DSP status even inside long native calls.
+        return
     value = 0
     if name == '_sbrk_r':
         value = brk
@@ -101,11 +124,25 @@ def sdk(uc, pc, size, name):
         assert read(r0) == 8192
         value = audio
     elif name == 'ndspChnWaveBufAdd':
-        assert read(r1) not in queued
-        queued.add(read(r1))
-        heard |= any(cpu.mem_read(audio, 8192))
+        buf = read(r1)
+        ptr, samples = struct.unpack('<II', cpu.mem_read(buf, 8))
+        assert buf not in queued and audio <= ptr < ptr + samples * 4 <= audio + 8192
+        pcm = cpu.mem_read(ptr, samples * 4)
+        audible = any(pcm)
+        heard |= audible
+        now = clock + instructions / 134000
+        if stress_mix and not frames:
+            if mixed:
+                assert now <= audio_end, f'audio starvation: {now - audio_end:.2f} ms'
+            if (mixed or audible) and mixed < len(tone_crc):
+                assert zlib.crc32(pcm) == tone_crc[mixed], f'tone mismatch in buffer {mixed}'
+            mixed += int(audible)
+        audio_end = max(audio_end, now) + samples * 1000 / 32768
+        queued[buf] = audio_end
+        cpu.mem_write(buf + 17, b'\x01')  # NDSP_WBUF_QUEUED
     elif name == 'ndspChnWaveBufClear':
         queued.clear()
+        audio_end = 0
     elif name == 'gfxGetFramebuffer':
         value = BOTTOM if read(r0) else TOP
     elif name == 'gfxScreenSwapBuffers' and not read(r0):
@@ -169,6 +206,9 @@ if 'rgb_lut' in symbols:
     cpu.mem_write(symbols['rgb_lut'], struct.pack('<32768H', *map(rgb, range(32768))))
 call('ui_init')
 if opt.tone:
+    if 'ctr_audio_pump' in symbols:
+        addr = symbols['ctr_audio_pump']
+        cpu.hook_add(UC_HOOK_CODE, sdk, 'ctr_audio_pump', addr, addr)
     for name in """ndspInit ndspSetOutputMode ndspChnSetInterp ndspChnSetRate ndspChnSetFormat
         ndspChnSetMix linearAlloc ndspSetMasterVol DSP_FlushDataCache ndspChnWaveBufAdd
         ndspChnWaveBufClear ndspExit linearFree""".split():
@@ -177,7 +217,7 @@ if opt.tone:
     call('ctr_audio_init')
 call('ctr_settings_defaults', SETTINGS)
 for _ in range(opt.runs):
-    frames = menu = 0
+    frames = menu = mixed = 0
     heard = False
     previous = instructions
     cpu.mem_write(symbols['ctr_quit_session'], b'\0')
@@ -186,6 +226,9 @@ for _ in range(opt.runs):
     assert frames == opt.frames and menu == (0 if opt.soft_key else 1)
     if opt.tone:
         assert heard and not queued, 'tone not mixed or queued buffers not released'
+    if stress_mix:
+        assert mixed >= len(tone_crc), f'only {mixed} audible blocks before first frame'
+        print(f'PASS: {mixed} audible blocks without starvation before first frame')
     print('PASS: ARM session exited, native heap retained', brk - 0x1000000)
 if opt.tone:
     call('ctr_audio_exit')

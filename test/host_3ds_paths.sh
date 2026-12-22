@@ -5,6 +5,8 @@ set -eu
 cd "$(dirname "$0")/../vendor/nano-java"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+cc -O2 -DNJ_RGB565 -Isrc/midp ../../test/sprite_rows.c src/midp/gfx.c -lm -o "$work/sprites"
+"$work/sprites"
 cc -std=gnu99 -O2 -D_POSIX_C_SOURCE=200809L -DNJ_THREADED_DISPATCH -DNJ_RGB565 \
     src/vm/*.c src/midp/*.c src/audio/*.c src/util/*.c platform/host/*.c \
     -lm -o "$work/runtime"

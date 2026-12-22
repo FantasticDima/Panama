@@ -12,7 +12,13 @@
 
 #include <stdlib.h>
 
-#define TIME_SLICE 2000   /* backward branches + calls */
+/* Count backward branches and calls. On 3DS the same thread services the
+ * DSP queue; long draw loops must return to the poll hook more often. */
+#ifdef NJ_3DS
+#define TIME_SLICE 512
+#else
+#define TIME_SLICE 2000
+#endif
 
 void (*vm_poll_hook)(void);
 

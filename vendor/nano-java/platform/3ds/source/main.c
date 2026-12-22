@@ -8,6 +8,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,10 @@
 #include "../../../src/util/png.h"
 
 #define MAX_MIDLETS 8
+
+/* libctru otherwise assigns up to 32 MiB to linear memory. Only display
+ * buffers, the camera and DSP need it; Java objects use the normal heap. */
+u32 __ctru_linear_heap_size = 8u << 20;
 
 typedef struct AppEntry {
     char path[280];
@@ -601,9 +606,12 @@ static int run_midlet(const AppEntry *app, const char *midlet, const CtrSettings
     ctr_quit_session = false;
     ctr_log_begin(app->path);
 
-    uint32_t free_mem = osGetMemRegionFree(MEMREGION_APPLICATION);
-    size_t reserve = 12u << 20;
-    size_t heap = free_mem > reserve + (10u << 20) ? free_mem - reserve : (10u << 20);
+    /* The process heaps have already been reserved from the application
+     * region. Measure space inside malloc's arena, not unassigned pages. */
+    size_t capacity = envGetHeapSize();
+    size_t reserve = mallinfo().uordblks + (12u << 20);
+    size_t heap = capacity > reserve + (10u << 20) ? capacity - reserve : (10u << 20);
+    heap &= ~((1u << 20) - 1);
     if (heap > (48u << 20))
         heap = 48u << 20;
 

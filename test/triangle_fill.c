@@ -24,6 +24,18 @@ int main(void)
         if (i % 7 == 0) b = y;
         if (i % 11 == 0) v = b;
         if (i % 17 == 0) { y = -16384; v = 16384; }
+        /* Large projected edges, including negative slopes whose 16.16
+         * rounding changes at heights above 32768. */
+        if (i % 5 == 0) {
+            y = -40000 + coordinate(30000);
+            v = y + 100000 + coordinate(20000);
+            if (i % 10 == 0) {
+                x = 90000;
+                u = -90000;
+                y = -65530;
+                v = 65541;
+            }
+        }
         memset(pixels, 0, sizeof pixels);
         reference_triangle(&old, &c, x,y,a,b,u,v, 1);
         gfx_fill_triangle(&current, &c, x,y,a,b,u,v, 1);

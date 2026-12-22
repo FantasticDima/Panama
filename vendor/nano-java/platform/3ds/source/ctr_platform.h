@@ -78,6 +78,7 @@ extern bool ctr_quit_session;
 int  ctr_run_vm(const char *jar, const char *jad, const char *midlet, const CtrSettings *s,
                 size_t heap, void *stack_base, bool *failed);
 void ctr_stop_vm(void);
+bool ctr_save_threads(const char *jar, const char *timing);
 
 /* Fatal error screen; does not return. */
 void ctr_fatal(const char *msg)

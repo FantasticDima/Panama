@@ -43,7 +43,14 @@ static inline uint16_t gfx_channels(unsigned r, unsigned g, unsigned b)
 
 static inline uint16_t gfx_pack(uint32_t rgb)
 {
+#if defined(NJ_3DS) || defined(NJ_RGB565)
+    /* Each input mask is an ARM immediate. Replicate green's top bit in
+     * the spare bit so the result still round-trips as three 5-bit values. */
+    return (uint16_t)(((rgb & 0xf80000) >> 8) | ((rgb & 0xf800) >> 5) |
+                      ((rgb & 0x8000) >> 10) | ((rgb & 0xf8) >> 3));
+#else
     return gfx_channels((rgb >> 19) & 31, (rgb >> 11) & 31, (rgb >> 3) & 31);
+#endif
 }
 
 static inline uint32_t gfx_unpack(uint16_t p)

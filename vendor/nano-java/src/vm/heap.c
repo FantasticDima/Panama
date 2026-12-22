@@ -66,6 +66,13 @@ void heap_init(size_t size)
 {
     size &= ~(size_t)(GRANULE - 1);
     heap_start = malloc(size);
+#ifdef NJ_3DS
+    /* A previous session may have left non-contiguous free blocks. */
+    while (!heap_start && size > (10u << 20)) {
+        size -= 1u << 20;
+        heap_start = malloc(size);
+    }
+#endif
     if (!heap_start)
         nj_fatal("cannot allocate a %u byte heap", (unsigned)size);
     heap_end = heap_start + size;

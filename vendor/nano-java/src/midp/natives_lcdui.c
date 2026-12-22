@@ -25,6 +25,7 @@ typedef struct {
 
 static Fields F;
 static bool   fields_ready;
+static bool   packed_context;
 
 static Field *field(const char *cls, const char *name, const char *desc)
 {
@@ -59,6 +60,14 @@ static void init_fields(void)
     F.g_font = field(G, "font", "Ljavax/microedition/lcdui/Font;");
     F.f_size = field(FN, "sizeIndex", "I");
     F.f_style = field(FN, "style", "I");
+    /* Check the class library once so the rasterizer can use constant
+     * offsets without assuming a particular compiler's field ordering. */
+    packed_context = F.g_target->offset == 0 && F.g_tx->offset == 1 &&
+        F.g_ty->offset == 2 && F.g_cx1->offset == 3 && F.g_cy1->offset == 4 &&
+        F.g_cx2->offset == 5 && F.g_cy2->offset == 6 && F.g_rgb->offset == 7 &&
+        F.g_pixel->offset == 8 && F.g_stroke->offset == 9 &&
+        F.img_width->offset == 0 && F.img_height->offset == 1 &&
+        F.img_pixels->offset == 2 && F.img_alpha->offset == 3;
     fields_ready = true;
 }
 
@@ -83,7 +92,22 @@ typedef struct {
 
 static bool ctx_of(Thread *t, Object *g, Ctx *x)
 {
-    init_fields();
+    if (!fields_ready) init_fields();
+    if (packed_context) {
+        const Slot *v = FIELDS(g);
+        if (!v[0].ref) { NPE(t); return false; }
+        const Slot *image = FIELDS(v[0].ref);
+        x->s.px = ARRAY_DATA(image[2].ref, uint16_t);
+        x->s.alpha = image[3].ref ? ARRAY_DATA(image[3].ref, uint8_t) : NULL;
+        x->s.w = image[0].i;
+        x->s.h = image[1].i;
+        x->tx = v[1].i;
+        x->ty = v[2].i;
+        x->c = (Clip){v[3].i, v[4].i, v[5].i, v[6].i};
+        x->color = (uint16_t)v[8].i;
+        x->dotted = v[9].i != 0;
+        return x->c.x1 < x->c.x2 && x->c.y1 < x->c.y2;
+    }
     Object *img = GET_REF(g, F.g_target);
     if (!img) {
         NPE(t);
@@ -109,7 +133,13 @@ static bool ctx_of(Thread *t, Object *g, Ctx *x)
 
 static int G_setColor(Thread *t, Slot *args, Slot *ret)
 {
-    init_fields();
+    if (!fields_ready) init_fields();
+    if (packed_context) {
+        Slot *v = FIELDS(args[0].ref);
+        v[7].i = A(1) & 0xffffff;
+        v[8].i = gfx_pack(A(1));
+        return NATIVE_OK;
+    }
     SET_INT(args[0].ref, F.g_rgb, A(1) & 0xffffff);
     SET_INT(args[0].ref, F.g_pixel, gfx_pack(A(1)));
     return NATIVE_OK;
@@ -584,11 +614,18 @@ static int Image_initRGB(Thread *t, Slot *args, Slot *ret)
         vm_throw_new(t, "java/lang/ArrayIndexOutOfBoundsException", NULL);
         return NATIVE_OK;
     }
+    const int32_t *src = ARRAY_DATA(rgb, int32_t);
+    /* A request to honor alpha needn't allocate a mask or force every
+     * later blit through the masked path when the image is fully opaque. */
+    if (alpha) {
+        int i = 0;
+        while (i < w * h && (uint32_t)src[i] >= 0xff000000u) i++;
+        alpha = i != w * h;
+    }
     if (!alloc_pixels(t, img, w, h, alpha))
         return NATIVE_OK;
     uint16_t      *px = ARRAY_DATA(GET_REF(img, F.img_pixels), uint16_t);
     uint8_t       *al = alpha ? ARRAY_DATA(GET_REF(img, F.img_alpha), uint8_t) : NULL;
-    const int32_t *src = ARRAY_DATA(rgb, int32_t);
     for (int i = 0; i < w * h; i++) {
         px[i] = gfx_pack((uint32_t)src[i]);
         if (al)
@@ -629,21 +666,22 @@ static int Image_initRegion(Thread *t, Slot *args, Slot *ret)
     opaque.alpha = NULL;
     gfx_blit(&out, &all, &opaque, x, y, w, h, tr, 0, 0);
     if (has_alpha) {
-        /* Transform the alpha plane by blitting it as a fake surface of
-         * 16-bit values. */
-        uint16_t *a16 = malloc(sizeof(uint16_t) * (size_t)src.w * src.h);
-        uint16_t *o16 = malloc(sizeof(uint16_t) * (size_t)dw * dh);
-        if (a16 && o16) {
-            for (int i = 0; i < src.w * src.h; i++)
-                a16[i] = src.alpha[i];
-            Surface as = {a16, NULL, src.w, src.h}, ao = {o16, NULL, dw, dh};
-            gfx_blit(&ao, &all, &as, x, y, w, h, tr, 0, 0);
-            uint8_t *al = ARRAY_DATA(GET_REF(dst, F.img_alpha), uint8_t);
-            for (int i = 0; i < dw * dh; i++)
-                al[i] = (uint8_t)o16[i];
+        /* Transform just the selected mask, without expanding the whole
+         * atlas and the result to temporary 16-bit surfaces. */
+        uint8_t *al = ARRAY_DATA(GET_REF(dst, F.img_alpha), uint8_t);
+        int start = (y + ((tr & 1) ? h - 1 : 0)) * src.w + x + ((tr & 2) ? w - 1 : 0);
+        int u = (tr & 2) ? -1 : 1, v = (tr & 1) ? -src.w : src.w;
+        int step = tr >= 4 ? v : u, pitch = tr >= 4 ? u : v;
+        unsigned mask = 255;
+        for (int j = 0; j < dh; j++) {
+            int k = start + j * pitch;
+            for (int i = 0; i < dw; i++, k += step) {
+                uint8_t a = src.alpha[k];
+                *al++ = a;
+                mask &= a;
+            }
         }
-        free(a16);
-        free(o16);
+        if (mask == 255) SET_REF(dst, F.img_alpha, NULL);
     }
     return NATIVE_OK;
 }
@@ -926,8 +964,22 @@ static const NativeEntry lcdui_natives[] = {
     {NULL, NULL, NULL, NULL}
 };
 
+/* These primitives only read Java objects and draw into existing storage.
+ * Field discovery and null targets need an ordinary frame for exceptions. */
+static bool draw_leaf(Method *target, Slot *args)
+{
+    NativeFn fn = target->native;
+    if (!(fn == G_fillTriangle && target->arg_slots == 7) &&
+        !((fn == G_fillRect || fn == G_drawLine) && target->arg_slots == 5))
+        return false;
+    if (!fields_ready || !GET_REF(args[0].ref, F.g_target)) return false;
+    fn(NULL, args, NULL);
+    return true;
+}
+
 void midp_lcdui_init(void)
 {
     fields_ready = false;
+    vm.try_leaf = draw_leaf;
     native_register(lcdui_natives);
 }

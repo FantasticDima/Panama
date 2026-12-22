@@ -32,9 +32,13 @@ public final class StringBuffer {
 
     private void ensure(int minimum) {
         if (minimum > value.length || shared) {
-            int n = value.length * 2 + 2;
-            if (n < minimum) {
-                n = minimum;
+            // Detaching a toString() snapshot is not a request to grow.
+            int n = value.length;
+            if (minimum > n) {
+                n = n * 2 + 2;
+                if (n < minimum) {
+                    n = minimum;
+                }
             }
             char[] nv = new char[n];
             System.arraycopy(value, 0, nv, 0, count);

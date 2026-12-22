@@ -13,6 +13,44 @@ static inline void plot(Surface *s, const Clip *c, int x, int y, uint16_t color)
         s->px[y * s->w + x] = color;
 }
 
+static inline void fill_span(uint16_t *row, int n, uint16_t color)
+{
+#if defined(NJ_3DS) && defined(__arm__) && !defined(__thumb__)
+    if (n >= 17) {
+        if ((uintptr_t)row & 2) {
+            *row++ = color;
+            n--;
+        }
+        uint32_t pair = (uint32_t)color * 0x10001u;
+        int blocks = n >> 4;
+        __asm__ volatile(
+            "mov r1, %[pair]\n\t"
+            "mov r2, %[pair]\n\t"
+            "mov r3, %[pair]\n\t"
+            "mov r0, %[pair]\n\t"
+            "1:\n\t"
+            "stmia %[dst]!, {r0-r3}\n\t"
+            "stmia %[dst]!, {r0-r3}\n\t"
+            "subs %[blocks], %[blocks], #1\n\t"
+            "bne 1b"
+            : [dst] "+&r"(row), [blocks] "+&r"(blocks)
+            : [pair] "r"(pair)
+            : "r0","r1","r2","r3","cc","memory");
+        n &= 15;
+    }
+#endif
+    if (n >= 8) {
+        uint32_t pair = (uint32_t)color * 0x10001u;
+        uint32_t block[4] = { pair, pair, pair, pair };
+        do {
+            memcpy(row, block, sizeof block);
+            row += 8;
+            n -= 8;
+        } while (n >= 8);
+    }
+    for (int i = 0; i < n; i++) row[i] = color;
+}
+
 void gfx_fill_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16_t color)
 {
     int x1 = x > c->x1 ? x : c->x1;
@@ -23,10 +61,12 @@ void gfx_fill_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16
         return;
     int n = x2 - x1;
     uint16_t *row = s->px + y1 * s->w + x1;
-    for (int i = 0; i < n; i++)
-        row[i] = color;
-    for (int yy = y1 + 1; yy < y2; yy++)
-        memcpy(s->px + yy * s->w + x1, row, (size_t)n * 2);
+    if (n == s->w) {
+        fill_span(row, n * (y2 - y1), color);
+        return;
+    }
+    for (int yy = y1; yy < y2; yy++)
+        fill_span(s->px + yy * s->w + x1, n, color);
 }
 
 void gfx_line(Surface *s, const Clip *c, int x1, int y1, int x2, int y2, uint16_t color, bool dotted)
@@ -93,19 +133,40 @@ void gfx_rect(Surface *s, const Clip *c, int x, int y, int w, int h, uint16_t co
     gfx_line(s, c, x + w, y + 1, x + w, y + h - 1, color, dotted);
 }
 
-/* Carry the fractional part between rows rather than dividing per pixel
- * row. With dy <= 32768, any non-tie is at least 1/65536 from a half,
- * so integer rounding agrees with the 16.16 path even on falling edges. */
+/* Carry the fractional part between rows rather than dividing per row. */
 typedef struct { int x, step, error, remainder, height; } TriangleEdge;
 
 static TriangleEdge triangle_edge(int x, int y, int end_x, int end_y, int row)
 {
     int dy = end_y - y, dx = end_x - x;
-    int step = dx / dy, rem = dx % dy;
-    if (rem < 0) { step--; rem += dy; }
+    int step = 0, rem = dx;
+    if (dx < 0 && dx >= -dy) {
+        step = -1;
+        rem += dy;
+    } else if (dx < 0 || dx >= dy) {
+        step = dx / dy;
+        rem = dx % dy;
+        if (rem < 0) { step--; rem += dy; }
+    }
     int offset = row - y;
-    int error = dy / 2 + offset * rem;
-    return (TriangleEdge){x + offset * step + error / dy, step, error % dy, rem, dy};
+    int error = dy / 2;
+    /* A negative 16.16 quotient truncates towards zero. It crosses a
+     * rounding threshold up to (but excluding) one 16.16 unit earlier. */
+    if (dy > 32768 && dx < 0)
+        error = (int)(((int64_t)dy * 32769 - 1) >> 16);
+    if (offset) {
+        x += offset * step;
+        if (dy <= 32768) {
+            error += offset * rem;
+            x += error / dy;
+            error %= dy;
+        } else {
+            int64_t total = error + (int64_t)offset * rem;
+            x += (int)(total / dy);
+            error = (int)(total % dy);
+        }
+    }
+    return (TriangleEdge){x, step, error, rem, dy};
 }
 
 static inline void edge_next(TriangleEdge *e)
@@ -123,6 +184,9 @@ static inline void edge_next(TriangleEdge *e)
 void gfx_fill_triangle(Surface *s, const Clip *c, int x1, int y1, int x2, int y2,
                        int x3, int y3, uint16_t color)
 {
+    if ((x1 < c->x1 && x2 < c->x1 && x3 < c->x1) ||
+        (x1 >= c->x2 && x2 >= c->x2 && x3 >= c->x2))
+        return;
     int t;
     if (y1 > y2) { t = y1; y1 = y2; y2 = t; t = x1; x1 = x2; x2 = t; }
     if (y2 > y3) { t = y2; y2 = y3; y3 = t; t = x2; x2 = x3; x3 = t; }
@@ -137,8 +201,12 @@ void gfx_fill_triangle(Surface *s, const Clip *c, int x1, int y1, int x2, int y2
     int ystart = y1 > c->y1 ? y1 : c->y1;
     int yend = y3 < c->y2 - 1 ? y3 : c->y2 - 1;
     if (ystart > yend) return;
-    if ((unsigned)y3 - (unsigned)y1 <= 32768 &&
-        x1 == (int16_t)x1 && x2 == (int16_t)x2 && x3 == (int16_t)x3) {
+    /* Bound both the accumulated error and the extra step after the
+     * last visible row. Projected scenery often extends far off screen. */
+    if ((unsigned)y3 - (unsigned)y1 <= (1u << 28) &&
+        (unsigned)x1 + (1u << 28) < (1u << 29) &&
+        (unsigned)x2 + (1u << 28) < (1u << 29) &&
+        (unsigned)x3 + (1u << 28) < (1u << 29)) {
         TriangleEdge a = triangle_edge(x1, y1, x3, y3, ystart);
         for (int y = ystart; y <= yend;) {
             bool upper = y < y2 || y2 == y3;
@@ -150,7 +218,7 @@ void gfx_fill_triangle(Surface *s, const Clip *c, int x1, int y1, int x2, int y2
                 if (l < c->x1) l = c->x1;
                 if (r >= c->x2) r = c->x2 - 1;
                 uint16_t *row = s->px + y * s->w;
-                for (int x = l; x <= r; x++) row[x] = color;
+                if (l <= r) fill_span(row + l, r - l + 1, color);
                 edge_next(&a);
                 edge_next(&b);
             }
@@ -293,7 +361,18 @@ static void copy_rows(uint16_t *restrict dst, int pitch, const uint16_t *restric
         const uint16_t *in = src + y * stride;
         if (width == 8) memcpy(out, in, 8 * sizeof *in);
         else if (width == 16) memcpy(out, in, 16 * sizeof *in);
-        else memcpy(out, in, width * sizeof *in);
+        else {
+            /* The ARM libc falls back to byte copies when row alignments
+             * differ. Fixed blocks let the compiler use unaligned words. */
+            int x = 0;
+            for (; x <= width - 16; x += 16)
+                memcpy(out + x, in + x, 16 * sizeof *in);
+            if (width - x >= 8) {
+                memcpy(out + x, in + x, 8 * sizeof *in);
+                x += 8;
+            }
+            for (; x < width; x++) out[x] = in[x];
+        }
     }
 }
 
@@ -374,7 +453,21 @@ void gfx_blit(Surface *dst, const Clip *c, const Surface *src, int sx, int sy, i
         uint16_t *out = dst->px + y * dst->w + x1;
         int si = (sy + v) * sstride + sx + u;
         if (!alpha) {
-            for (int x = x1; x < x2; x++, si += step)
+            int x = x1;
+            if (step == -1) {
+                /* Reverse pairs in registers. Clipping can leave either
+                 * endpoint only halfword-aligned. */
+                for (; x <= x2 - 8; x += 8, si -= 8, out += 8) {
+                    uint32_t words[4];
+                    memcpy(words, spx + si - 7, sizeof words);
+                    for (int j = 0; j < 4; j++) {
+                        uint32_t v = words[3 - j];
+                        v = (v << 16) | (v >> 16);
+                        memcpy(out + 2*j, &v, sizeof v);
+                    }
+                }
+            }
+            for (; x < x2; x++, si += step)
                 *out++ = spx[si];
         } else {
             int x = x1;
@@ -401,6 +494,23 @@ void gfx_blit(Surface *dst, const Clip *c, const Surface *src, int sx, int sy, i
                     for (int k = 0; k < 4; k++)
                         out[k] = gfx_blend(out[k], spx[si+k], alpha[si+k]);
                 }
+            } else if (step == -1) {
+                for (; x <= x2 - 4; x += 4, si -= 4, out += 4) {
+                    uint32_t mask;
+                    memcpy(&mask, alpha + si - 3, sizeof mask);
+                    if (!mask) continue;
+                    if (mask == UINT32_MAX) {
+                        uint32_t pair[2];
+                        memcpy(pair, spx + si - 3, sizeof pair);
+                        uint32_t a = (pair[1] >> 16) | (pair[1] << 16);
+                        uint32_t b = (pair[0] >> 16) | (pair[0] << 16);
+                        memcpy(out, &a, sizeof a);
+                        memcpy(out + 2, &b, sizeof b);
+                        continue;
+                    }
+                    for (int k = 0; k < 4; k++)
+                        out[k] = gfx_blend(out[k], spx[si-k], alpha[si-k]);
+                }
             }
             for (; x < x2; x++, si += step, out++) {
                 unsigned a = alpha[si];
@@ -412,6 +522,17 @@ void gfx_blit(Surface *dst, const Clip *c, const Surface *src, int sx, int sy, i
     free(tmp);
 }
 
+/* DrawRGB already has the source channels in separate bytes. Blend them
+ * directly rather than packing and then immediately unpacking the source. */
+static inline uint16_t blend_argb(uint16_t dst, uint32_t src, unsigned a)
+{
+    unsigned ia = 255 - a;
+    unsigned r = (((src >> 19) & 31) * a + ((dst >> GFX_R) & 31) * ia) / 255;
+    unsigned g = (((src >> 11) & 31) * a + ((dst >> GFX_G) & 31) * ia) / 255;
+    unsigned b = (((src >> 3) & 31) * a + ((dst >> GFX_B) & 31) * ia) / 255;
+    return gfx_channels(r, g, b);
+}
+
 void gfx_draw_rgb(Surface *dst, const Clip *c, const int32_t *rgb, int offset, int scan,
                   int x, int y, int w, int h, bool alpha)
 {
@@ -419,14 +540,44 @@ void gfx_draw_rgb(Surface *dst, const Clip *c, const int32_t *rgb, int offset, i
     int y1 = y > c->y1 ? y : c->y1;
     int x2 = x + w < c->x2 ? x + w : c->x2;
     int y2 = y + h < c->y2 ? y + h : c->y2;
+    if (x1 >= x2 || y1 >= y2) return;
     for (int yy = y1; yy < y2; yy++) {
         const int32_t *row = rgb + offset + (yy - y) * scan + (x1 - x);
         uint16_t      *out = dst->px + yy * dst->w + x1;
-        for (int xx = x1; xx < x2; xx++, row++, out++) {
-            uint32_t argb = (uint32_t)*row;
-            unsigned a = alpha ? argb >> 24 : 255;
-            if (a)
-                *out = gfx_blend(*out, gfx_pack(argb), a);
+        if (!alpha) {
+            for (int i = 0; i < x2 - x1; i++) out[i] = gfx_pack(row[i]);
+            continue;
+        }
+        /* Software-scaled sprites often repeat the same ARGB value for
+         * several pixels. Reuse a blend only while both inputs match. */
+        const int32_t *end = row + (x2 - x1);
+        while (row < end) {
+            int32_t pixel = *row++;
+            unsigned a = (uint32_t)pixel >> 24;
+            if (!a) {
+                const int32_t *start = row - 1;
+                /* Transparent padding may contain arbitrary RGB values. */
+                while (end - row >= 4 &&
+                       !((row[0] | row[1] | row[2] | row[3]) & 0xff000000u))
+                    row += 4;
+                while (row < end && !((uint32_t)*row >> 24)) row++;
+                out += row - start;
+            } else if (a == 255) {
+                uint16_t color = gfx_pack(pixel);
+                *out++ = color;
+                while (row < end && *row == pixel) {
+                    *out++ = color;
+                    row++;
+                }
+            } else {
+                uint16_t background = *out;
+                uint16_t result = blend_argb(background, pixel, a);
+                *out++ = result;
+                while (row < end && *row == pixel && *out == background) {
+                    *out++ = result;
+                    row++;
+                }
+            }
         }
     }
 }

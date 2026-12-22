@@ -2,7 +2,26 @@ import com.nokia.mid.ui.*;
 import javax.microedition.lcdui.*;
 
 public class PixelTest {
+    static void regionAlpha() {
+        int[] pixels = new int[20];
+        for (int i = 0; i < pixels.length; i++) pixels[i] = (i * 11 << 24) | 0xffffff;
+        Image src = Image.createRGBImage(pixels, 5, 4, true);
+        int[][] order = {
+            {6,7,8,11,12,13}, {11,12,13,6,7,8}, {8,7,6,13,12,11}, {13,12,11,8,7,6},
+            {6,11,7,12,8,13}, {11,6,12,7,13,8}, {8,13,7,12,6,11}, {13,8,12,7,11,6}
+        };
+        int[] out = new int[6];
+        for (int tr = 0; tr < 8; tr++) {
+            Image crop = Image.createImage(src, 1, 1, 3, 2, tr);
+            int w = tr < 4 ? 3 : 2;
+            crop.getRGB(out, 0, w, 0, 0, w, 6 / w);
+            for (int i = 0; i < 6; i++)
+                if (out[i] != pixels[order[tr][i]]) throw new RuntimeException("region alpha");
+        }
+    }
+
     public static void main(String[] args) {
+        regionAlpha();
         Image img = Image.createImage(42, 48);
         Graphics g = img.getGraphics();
         g.translate(2, 1);

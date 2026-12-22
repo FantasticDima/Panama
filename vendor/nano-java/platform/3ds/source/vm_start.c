@@ -42,14 +42,42 @@ void ctr_stop_vm(void)
     vm.exit_requested = true;
 }
 
+/* The pause menu runs between slices, with every frame saved. Don't ask a
+ * stalled Java thread to allocate or format its own stack trace. */
+bool ctr_save_threads(const char *jar, const char *timing)
+{
+    static const char *const states[] = {
+        "runnable", "sleeping", "waiting", "blocked", "event wait", "terminated"
+    };
+    FILE *out = fopen("sdmc:/3ds/j2me/threads.txt", "wb");
+    if (!out) return false;
+    fprintf(out, "Panama 1.8\n%s\n%s\nHeap: %lu of %lu bytes free\n",
+            jar ? jar : "", timing, (unsigned long)heap_free_bytes(),
+            (unsigned long)heap_total_bytes());
+    for (Thread *t = vm.threads; t; t = t->next) {
+        fprintf(out, "\nThread %p: %s", (void *)t, states[t->state]);
+        if (t->state == TS_BLOCKED && t->blocked_on)
+            fprintf(out, " on owner %p", (void *)t->blocked_on->owner);
+        if (t->wake_time)
+            fprintf(out, " (wake in %lld ms)", (long long)(t->wake_time - pal_time_ms()));
+        fputc('\n', out);
+        for (int i = t->depth - 1; i >= 0; i--) {
+            Frame *f = &t->frames[i];
+            Method *m = f->m;
+            fprintf(out, "  %s.%s%s @%ld\n", m->cls->name, m->name, m->desc,
+                    m->code && f->pc ? (long)(f->pc - m->code) : -1L);
+        }
+    }
+    bool ok = !ferror(out);
+    return fclose(out) == 0 && ok;
+}
+
 int ctr_run_vm(const char *jar, const char *jad, const char *midlet, const CtrSettings *s,
                size_t heap, void *stack_base, bool *failed)
 {
     *failed = false;
 
     char msg[96];
-    snprintf(msg, sizeof msg, "Java heap: %u KB\n", (unsigned)(heap >> 10));
-    pal_console_write(msg, (int)strlen(msg));
 
     heap_set_stack_base(stack_base);
 
@@ -58,6 +86,8 @@ int ctr_run_vm(const char *jar, const char *jad, const char *midlet, const CtrSe
         *failed = true;
         return 1;
     }
+    snprintf(msg, sizeof msg, "Java heap: %u KB\n", (unsigned)(heap_total_bytes() >> 10));
+    pal_console_write(msg, (int)strlen(msg));
     midp_init();
     native_register(platform_natives);
     lan_start(s->room);

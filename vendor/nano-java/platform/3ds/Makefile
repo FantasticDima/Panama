@@ -114,6 +114,9 @@ $(OUTPUT).3dsx	:	$(OUTPUT).elf $(_3DSXDEPS)
 
 $(OFILES_SOURCES) : $(HFILES) $(OFILES_BIN)
 
+# Let GCC specialize the rasterizer's inner loops for the ARM11.
+gfx.o: CFLAGS += -O3
+
 $(OUTPUT).elf	:	$(OFILES)
 
 %.bin.o	%_bin.h :	%.bin

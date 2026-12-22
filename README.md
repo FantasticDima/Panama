@@ -68,10 +68,14 @@ mirrors the game so you can tap and drag directly, even when rotated.
 In the pause menu, **X** toggles rotation, **Y** toggles FPS, **A** resumes
 and **B** returns to the launcher.
 
-In v1.7, turn on FPS, resume for a few seconds, then press **SELECT**
+Turn on FPS, resume for a few seconds, then press **SELECT**
 again to see average milliseconds per frame. **Video** covers screen output,
 **DSP** audio mixing, **Sync** display waits and **Idle** sleep time.
 **Game** is the remaining time, including Java and software drawing.
+
+If a game freezes but **SELECT** still works, turn on FPS and press **R**
+in the pause menu. This saves the Java thread stacks and free heap space
+to `sdmc:/3ds/j2me/threads.txt`. Attach it to your bug report.
 
 <img src="docs/previews/Panama-keypad.png" width="320" alt="Phone keypad with a sample Wi-Fi connection and FPS display">
 

@@ -19,6 +19,14 @@
 
 #define U2(p)  ((uint16_t)(((p)[0] << 8) | (p)[1]))
 #define S2(p)  ((int16_t)U2(p))
+/* Field and invocation operands are converted once during preparation.
+ * The index can be unaligned, even when the code buffer is aligned. */
+static inline uint16_t cp_index(const uint8_t *p)
+{
+    uint16_t index;
+    memcpy(&index, p, sizeof index);
+    return index;
+}
 #define S4(p)  ((int32_t)(((uint32_t)(p)[0] << 24) | ((uint32_t)(p)[1] << 16) | \
                           ((uint32_t)(p)[2] << 8) | (uint32_t)(p)[3]))
 
@@ -255,14 +263,15 @@ static Object *resolve_string(Thread *t, Class *cur, uint16_t idx)
 /* ------------------------------------------------------------------------ */
 /* Frames and class initialization                                          */
 
-static inline Frame *push_frame(Thread *t, Method *m, Slot *args, Object *lock, uint8_t skip)
+static inline Frame *push_frame(Thread *t, Frame *f, Method *m, Slot *args,
+                                Object *lock, uint8_t skip)
 {
     if (t->depth >= t->max_frames ||
         m->max_locals + m->max_stack > t->stack_limit - args) {
         vm_throw_new(t, "java/lang/StackOverflowError", NULL);
         return NULL;
     }
-    Frame *f = &t->frames[t->depth++];
+    t->depth++;
     f->m = m;
     f->pc = m->code;
     f->locals = args;
@@ -274,7 +283,7 @@ static inline Frame *push_frame(Thread *t, Method *m, Slot *args, Object *lock, 
 
 bool interp_push_frame(Thread *t, Method *m, Slot *args)
 {
-    return push_frame(t, m, args, NULL, 0) != NULL;
+    return push_frame(t, t->frames + t->depth, m, args, NULL, 0) != NULL;
 }
 
 static bool set_constant_values(Thread *t, Class *c)
@@ -410,11 +419,108 @@ uint64_t nj_opstats[256];
 /* Inline cache for interface calls, keyed by call site. */
 static struct { const uint8_t *pc; Class *cls; Method *m; } icache[256];
 
+/* Perspective calculations often reuse the same depth across adjacent
+ * points. Cache only integers, never references into a Java heap. */
+static uint32_t depth_reciprocal(uint32_t depth)
+{
+    static struct { uint32_t depth, inverse; } cache[1024];
+    unsigned slot = depth & 1023;
+    if (cache[slot].depth != depth) {
+        cache[slot].inverse = UINT32_MAX / depth;
+        cache[slot].depth = depth;
+    }
+    return cache[slot].inverse;
+}
+
+static inline uint32_t projected_offset(jint product, uint32_t depth, uint32_t inverse)
+{
+    uint32_t magnitude = product < 0 ? 0u - product : (uint32_t)product;
+    /* Multiplying by floor((2^32-1)/depth) can underestimate the
+     * quotient by at most one. Recover that unit before restoring sign. */
+    uint32_t q = ((uint64_t)magnitude * inverse) >> 32;
+    q += magnitude - q * depth >= depth;
+    return product < 0 ? 0u - q : q;
+}
+
+/* Keep the temporary values out of the interpreter's register allocation.
+ * The three layouts differ only in which local indices use a full byte. */
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline unsigned project_values(const uint8_t *pc, Slot *lv, unsigned a, unsigned b,
+                                      uint32_t cx, uint32_t cy, uint32_t factor)
+{
+    unsigned len = 11 + a + b;
+    const uint8_t *q = pc + len + 1;
+    jint z = lv[b ? pc[9+a] : pc[8+a]-0x1a].i;
+    if (z <= 0) return 0;
+    uint32_t inverse = depth_reciprocal(z);
+    jint x = (jint)(lv[a ? pc[4] : pc[3]-0x1a].i * factor);
+    lv[pc[len]-0x3b].i = (jint)(cx + projected_offset(x, z, inverse));
+    /* The second coordinate may read the first destination. */
+    jint y = (jint)(lv[b ? q[4] : q[3]-0x1a].i * factor);
+    lv[b ? q[14] : q[11]-0x3b].i = (jint)(cy - projected_offset(y, z, inverse));
+    return len + 13 + 3*b;
+}
+
+static inline unsigned project_layout(const uint8_t *pc, CPEntry *cp, Slot *lv,
+                                      unsigned a, unsigned b, bool triangle)
+{
+    CPEntry *cx = &cp[cp_index(pc + 1)], *cy = &cp[cp_index(pc + 13 + a + b)];
+    CPEntry *scale = &cp[cp_index(pc + 5 + a)];
+    if (cx->resolved != CP_STATIC_SLOT || cy->resolved != CP_STATIC_SLOT ||
+        scale->resolved != CP_STATIC_SLOT) return 0;
+    uint32_t x = cx->v.static_slot->i, y = cy->v.static_slot->i;
+    uint32_t factor = scale->v.static_slot->i;
+    unsigned len = project_values(pc, lv, a, b, x, y, factor);
+    /* Stop before any nonpositive depth. Earlier stores are committed;
+     * the interpreter resumes at the first unprocessed point. */
+    if (triangle && len) {
+        len += project_values(pc + 24, lv, 0, 1, x, y, factor);
+        if (len == 52) len += project_values(pc + 52, lv, 1, 1, x, y, factor);
+    }
+    return len;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static unsigned project_pair(const uint8_t *pc, CPEntry *cp, Slot *lv)
+{
+    if (pc[3] == 0x15) return project_layout(pc, cp, lv, 1, 1, false);
+    if (pc[8] == 0x15) return project_layout(pc, cp, lv, 0, 1, false);
+    return project_layout(pc, cp, lv, 0, 0, *pc == 0xf1);
+}
+
+/* Preserve the interior getfield as an independent instruction. A branch
+ * into it takes a receiver from the stack, not from the enclosing load. */
+static void quick_field(Method *m, const uint8_t *field, uint16_t offset, int prefix)
+{
+    uint8_t *p = m->code + (field - m->code);
+    memcpy(p + 1, &offset, sizeof offset);
+    p[0] = 0xf6;
+    p[-prefix] = 0xf7;
+}
+
+#ifndef NJ_OPSTATS
+/* Only class metadata and offsets survive between calls. Always reload the
+ * guard and the fields themselves: Java may change either at any time. */
+typedef struct {
+    Method *wrapper;
+    Class *receiver;
+    Slot *guard;
+    int slots, x, y;
+} GetterCache;
+static GetterCache getters[64];
+#endif
+
 void interp_reset(void)
 {
     memset(icache, 0, sizeof icache);
 #ifndef NJ_OPSTATS
+    memset(getters, 0, sizeof getters);
     memset(scan_cache, 0, sizeof scan_cache);
+    memset(stretch_cache, 0, sizeof stretch_cache);
 #endif
 }
 
@@ -431,6 +537,61 @@ static Method *icache_lookup(const uint8_t *pc, Class *cls, Method *im)
     icache[h].m = m;
     return m;
 }
+
+#ifndef NJ_OPSTATS
+/* Only bypass both frames once their fields and virtual target are known.
+ * The ordinary invocation handles initialization, faults and slice ends. */
+static int guarded_getter(Method *m, Slot *args, Thread *t, int budget)
+{
+    Object *o = args[0].ref;
+    GetterCache *hit = &getters[((uintptr_t)m >> 3) & 63];
+    if (hit->wrapper == m && !hit->guard->ref && o && o->cls == hit->receiver &&
+        budget >= 2 && t->depth + 1 < t->max_frames &&
+        t->stack_limit - args >= hit->slots) {
+        Slot value = FIELDS(o)[hit->x];
+        if (hit->y >= 0)
+            value.i = (jint)((uint32_t)value.i - FIELDS(o)[hit->y].i);
+        args[0] = value;
+        return 2;
+    }
+    CPEntry *cp = m->cls->cp;
+    CPEntry *guard = &cp[cp_index(m->code + 1)];
+    if (guard->resolved != CP_STATIC_SLOT) return 0;
+    if (guard->v.static_slot->ref) {
+        CPEntry *value = &cp[cp_index(m->code + 7)];
+        if (value->resolved != CP_STATIC_SLOT) return 0;
+        args[0] = *value->v.static_slot;
+        return 1;
+    }
+    CPEntry *target = &cp[cp_index(m->code + 12)];
+    if (!target->resolved || !o || budget < 2 || t->depth + 1 >= t->max_frames)
+        return 0;
+    Method *getter = target->v.method;
+    if (getter->cls->flags & CF_INTERFACE) return 0;
+    if (!(getter->access & ACC_PRIVATE) && getter->vtable_index < o->cls->vtable_len)
+        getter = o->cls->vtable[getter->vtable_index];
+    if (!getter || (getter->access & ACC_NATIVE) ||
+        m->max_locals + getter->max_locals + getter->max_stack > t->stack_limit - args ||
+        (getter->shortcut != CALL_DIFFERENCE && getter->shortcut != CALL_GETTER))
+        return 0;
+    CPEntry *fields = getter->cls->cp;
+    CPEntry *x = &fields[cp_index(getter->code + 2)];
+    if (x->resolved != 1) return 0;
+    Slot value = FIELDS(o)[x->field_offset];
+    int second = -1;
+    if (getter->shortcut == CALL_DIFFERENCE) {
+        CPEntry *y = &fields[cp_index(getter->code + 6)];
+        if (y->resolved != 1) return 0;
+        second = y->field_offset;
+        value.i = (jint)((uint32_t)value.i - FIELDS(o)[y->field_offset].i);
+    }
+    *hit = (GetterCache){m, o->cls, guard->v.static_slot,
+                         m->max_locals + getter->max_locals + getter->max_stack,
+                         x->field_offset, second};
+    args[0] = value;
+    return 2;
+}
+#endif
 
 NJ_HOT void interp_run(Thread *t, int budget)
 {
@@ -478,7 +639,12 @@ NJ_HOT void interp_run(Thread *t, int budget)
 
 /* Resolved constant pool entries are read inline; only the first execution
  * of an instruction calls the resolver. */
-#define RESOLVE(var, member, fn) do {         CPEntry *e_ = &cp[U2(pc + 1)];         if (e_->resolved) {             var = e_->v.member;         } else {             SAVE_FRAME();             var = fn(t, cls, U2(pc + 1));             if (!var) goto exception;         } } while (0)
+#define RESOLVE(var, member, fn) do { \
+        uint16_t idx_ = cp_index(pc + 1); \
+        CPEntry *e_ = &cp[idx_]; \
+        if (e_->resolved) { var = e_->v.member; } \
+        else { SAVE_FRAME(); var = fn(t, cls, idx_); if (!var) goto exception; } \
+    } while (0)
 
 /* Re-executes the current instruction after a class initializer. */
 #define ENSURE_INIT(c) do { \
@@ -517,7 +683,10 @@ NJ_HOT void interp_run(Thread *t, int budget)
             &&op_0xc5, &&op_0xc6, &&op_0xc7, &&op_0xc8, &&op_0xc9,
             &&op_0xca, &&op_0xcb, &&op_0xcc, &&op_0xcd, &&op_0xce, &&op_0xcf,
             ROW(d), ROW(e),
-            [0xf0 ... 0xff] = &&illegal
+            &&op_0xf0, &&op_0xf1, &&op_0xf2,
+            &&op_0xf3, &&op_0xf4, &&op_0xf5, &&op_0xf6, &&op_0xf7,
+            &&op_0xf8, &&op_0xf9, &&op_0xfa, &&op_0xfb, &&op_0xfc, &&op_0xfd,
+            &&op_0xfe, &&op_0xff
         };
 #undef ROW
         goto *targets[*pc];
@@ -568,31 +737,170 @@ NJ_HOT void interp_run(Thread *t, int budget)
         /* Loads */
         OP(0x15): OP(0x17): OP(0x19): *sp++ = lv[pc[1]]; pc += 2; break;
         OP(0x16): OP(0x18): sp[0] = lv[pc[1]]; sp[1] = lv[pc[1] + 1]; sp += 2; pc += 2; break;
-        OP(0x1a): OP(0x1b): OP(0x1c): OP(0x1d): *sp++ = lv[*pc - 0x1a]; pc++; break;
+        /* Dispatch directly to constant offsets for the first four slots.
+         * JVM int, float and reference loads all copy one raw slot. */
+        OP(0x1a): OP(0x22): OP(0x2a): *sp++ = lv[0]; pc++; break;
+        OP(0x1b): OP(0x23): OP(0x2b): *sp++ = lv[1]; pc++; break;
+        OP(0x1c): OP(0x24): OP(0x2c): *sp++ = lv[2]; pc++; break;
+        OP(0x1d): OP(0x25): OP(0x2d): *sp++ = lv[3]; pc++; break;
         OP(0x1e): OP(0x1f): OP(0x20): OP(0x21): {
             int n = *pc - 0x1e; sp[0] = lv[n]; sp[1] = lv[n + 1]; sp += 2; pc++; break;
         }
-        OP(0x22): OP(0x23): OP(0x24): OP(0x25): *sp++ = lv[*pc - 0x22]; pc++; break;
         OP(0x26): OP(0x27): OP(0x28): OP(0x29): {
             int n = *pc - 0x26; sp[0] = lv[n]; sp[1] = lv[n + 1]; sp += 2; pc++; break;
         }
-        OP(0x2a): OP(0x2b): OP(0x2c): OP(0x2d): *sp++ = lv[*pc - 0x2a]; pc++; break;
-        OP(0xe0): OP(0xe1): OP(0xe2): OP(0xe3): OP(0xe7): {
-            Slot receiver = lv[*pc == 0xe7 ? pc[1] : *pc - 0xe0];
-            pc += *pc == 0xe7 ? 2 : 1;
-            CPEntry *e = &cp[U2(pc + 1)];
+        OP(0xed): {
+            Slot receiver = lv[pc[1]];
+            if (pc[4] == 0x32) {
+                /* if ((item = array[i]) == null) ... */
+                jint i = lv[pc[3]].i;
+                pc += 4;
+                ARRAY_CHECK(receiver.ref, i);
+                Object *item = ARRAY_DATA(receiver.ref, Object *)[i];
+                lv[pc[2] - 0x4b].ref = item;
+                pc += 3;
+                if (!item) BRANCH(S2(pc + 1));
+                pc += 3;
+                break;
+            }
+            lv[pc[5]] = lv[pc[3]];
+            lv[pc[8]] = receiver;
+            pc += 9;
+            CPEntry *field = &cp[cp_index(pc + 1)];
+            if (receiver.ref && field->resolved == 1) {
+                Object *array = FIELDS(receiver.ref)[field->field_offset].ref;
+                jint i = lv[pc[4]].i;
+                if (array && (unsigned)i < (unsigned)ARRAY_LEN(array)) {
+                    PUSH_I(ARRAY_DATA(array, jshort)[i]);
+                    pc += 6;
+                    break;
+                }
+            }
+            *sp++ = receiver; /* retry getfield at its original PC */
+            break;
+        }
+        OP(0xf7): {
+            Object *o;
+            if (pc[1] == 0xf6) { o = lv[0].ref; pc++; }
+            else { o = lv[pc[1]].ref; pc += 2; }
+            NULL_CHECK(o);
+            *sp++ = FIELDS(o)[cp_index(pc + 1)];
+            pc += 3;
+            break;
+        }
+        OP(0xf6): {
+            Object *o = sp[-1].ref;
+            NULL_CHECK(o);
+            sp[-1] = FIELDS(o)[cp_index(pc + 1)];
+            pc += 3;
+            break;
+        }
+        OP(0xe0): OP(0xe1): {
+            if (*pc == 0xe1 && pc[1] != 0xb4) {
+                Object *o = lv[pc[1]].ref;
+                CPEntry *e = &cp[cp_index(pc + 3)];
+                pc += 2;
+                if (!o || e->resolved != 1) {
+                    PUSH_R(o);
+                    break;
+                }
+                Object *a = FIELDS(o)[e->field_offset].ref;
+                jint i = lv[pc[4]].i;
+                pc += 5;
+                ARRAY_CHECK(a, i);
+                if (*pc == 0x33) {
+                    PUSH_I(ARRAY_DATA(a, uint8_t)[i]);
+                    pc += 5;
+                } else {
+                    if (*pc == 0x35) PUSH_I(ARRAY_DATA(a, jshort)[i]);
+                    else if (*pc == 0x32) PUSH_R(ARRAY_DATA(a, Object *)[i]);
+                    else PUSH_I(ARRAY_DATA(a, jint)[i]);
+                    pc++;
+                }
+                break;
+            }
+            Slot receiver = lv[*pc - 0xe0];
+            pc++;
+            CPEntry *e = &cp[cp_index(pc + 1)];
             if (receiver.ref && e->resolved == 1) {
+                /* Getter shortcuts still need the original pool indices. */
+                if (pc[-1] == 0xe0 && !m->shortcut) quick_field(m, pc, e->field_offset, 1);
+                *sp++ = FIELDS(receiver.ref)[e->field_offset];
+                pc += 3;
+            } else *sp++ = receiver;
+            break;
+        }
+        OP(0xe7): {
+            Slot receiver = lv[pc[1]];
+            pc += 2;
+            CPEntry *e = &cp[cp_index(pc + 1)];
+            if (receiver.ref && e->resolved == 1) {
+                if (pc[-1] != 0xf6 && !m->shortcut) quick_field(m, pc, e->field_offset, 2);
                 *sp++ = FIELDS(receiver.ref)[e->field_offset];
                 pc += 3;
             } else *sp++ = receiver; /* retry at the original getfield */
             break;
         }
-        OP(0xe4): OP(0xe5): {
+        OP(0xfb): {
             Object *a = lv[0].ref;
-            int idx = *pc == 0xe4 ? pc[1] - 3 : (jbyte)pc[2];
-            int len = *pc == 0xe4 ? 5 : 6;
+            unsigned wide = pc[9] == 0x10;
+            unsigned i = pc[1]-3, j = wide ? pc[10] : pc[9]-3, k = pc[18+wide];
+            unsigned n = a ? ARRAY_LEN(a) : 0;
+            if (i >= n || j >= n || k >= n) {
+                /* Execute each store before the first fault in Java. */
+                PUSH_R(a);
+                pc++;
+                break;
+            }
+            const jshort *v = ARRAY_DATA(a, jshort);
+            uint32_t offset = lv[pc[4]].i;
+            lv[pc[7]].i = (jint)(offset + v[i]);
+            lv[pc[15+wide]].i = (jint)(offset + v[j]);
+            lv[pc[24+wide]].i = (jint)(offset + v[k]);
+            pc += 25 + wide;
+            break;
+        }
+        OP(0xfa): {
+            Object *a = lv[0].ref;
+            int idx = pc[1] == 0x10 ? (jbyte)pc[2] : pc[1] - 3;
+            int len = pc[1] == 0x10 ? 9 : 8;
             if (a && (unsigned)idx < (unsigned)ARRAY_LEN(a)) {
-                lv[pc[len-1]].i = ARRAY_DATA(a, jshort)[idx];
+                uint32_t offset = lv[pc[len-4]].i;
+                lv[pc[len-1]].i = (jint)(offset + ARRAY_DATA(a, jshort)[idx]);
+                pc += len;
+            } else {
+                PUSH_R(a);
+                pc++;
+            }
+            break;
+        }
+        OP(0xe2): sp[-1].i &= cp[pc[1]].v.i; pc += 3; break;
+        OP(0xe3): {
+            if (pc[1] != 0x99) {
+                jint bits = POP_I() & U2(pc + 1);
+                pc += 4;
+                if ((!bits) == (*pc == 0x99)) BRANCH(S2(pc + 1));
+                pc += 3;
+                break;
+            }
+            sp -= 2;
+            pc++;
+            if (!(sp[0].i & sp[1].i)) BRANCH(S2(pc + 1));
+            pc += 3;
+            break;
+        }
+        OP(0xe4): lv[pc[2]].i = 0; pc += 3; break;
+        OP(0xe5): {
+            Object *a = lv[0].ref;
+            int idx = pc[1] == 0x10 ? (jbyte)pc[2] : pc[1] - 3;
+            int len = pc[1] == 0x10 ? 6 : 5;
+            if (a && (unsigned)idx < (unsigned)ARRAY_LEN(a)) {
+                jint value = ARRAY_DATA(a, jshort)[idx];
+                if (pc[3] == 0x59) {
+                    PUSH_I(value);
+                    len++;
+                }
+                lv[pc[len-1]].i = value;
                 pc += len;
             } else {
                 PUSH_R(a);
@@ -603,7 +911,29 @@ NJ_HOT void interp_run(Thread *t, int budget)
         OP(0xe6): lv[pc[2]] = sp[-1]; pc += 3; break;
         OP(0xe8): lv[pc[2]].i = (jint)((uint32_t)sp[-2].i + sp[-1].i); sp -= 2; pc += 3; break;
         OP(0xe9): lv[pc[2]].i = (jint)((uint32_t)sp[-2].i - sp[-1].i); sp -= 2; pc += 3; break;
-        OP(0xea): OP(0xeb): OP(0xec): OP(0xed):
+        OP(0xea): OP(0xeb):
+            if (pc[1] == 0x9e) {
+                jint mask = lv[3].i;
+                uint32_t result = lv[4].i, weight = lv[2].i;
+                while (mask > 0) {
+                    uint32_t sum = (lv[0].i & mask) * weight +
+                                   (lv[1].i & mask) * (256u - weight);
+                    result |= ((jint)sum >> 8) & mask;
+                    mask >>= 8;
+                    if (--budget < 0) break;
+                }
+                lv[3].i = mask;
+                lv[4].i = (jint)result;
+                if (budget < 0) { SAVE_FRAME(); return; }
+                pc += 37;
+                break;
+            }
+            if (pc[1] == 0x36) {
+                lv[pc[2]] = lv[2];
+                lv[pc[5]] = lv[3];
+                pc += 6;
+                break;
+            }
             *sp++ = lv[*pc - 0xea]; *sp++ = lv[pc[1] - 0x1a]; pc += 2; break;
         OP(0xee):
             lv[pc[1]].i = (jint)((uint32_t)lv[pc[1]].i + (jbyte)pc[2]);
@@ -613,6 +943,64 @@ NJ_HOT void interp_run(Thread *t, int budget)
             sp[0] = lv[pc[1]]; sp[1] = lv[pc[3]];
             sp[2] = lv[pc[5]]; sp[3] = lv[pc[7]];
             pc += 8; sp += 4; break;
+        OP(0xec): {
+            bool equal = lv[pc[1]].i == pc[2] - 3;
+            pc += 3;
+            if (equal == (*pc == 0x9f)) BRANCH(S2(pc + 1));
+            pc += 3;
+            break;
+        }
+        OP(0xff): {
+            if (pc[2] != 0x10) {
+                unsigned map = m->limit_map, value = lv[pc[1]].i;
+                pc += (map >> 16) - 3;
+                if (value >= 16 || !(map & (1u << value))) BRANCH(S2(pc + 1));
+                pc += 3;
+                break;
+            }
+            bool ge = lv[pc[1]].i >= (jbyte)pc[3];
+            pc += 4;
+            if (ge) BRANCH(S2(pc + 1));
+            pc += 3;
+            break;
+        }
+        OP(0xf8): {
+            if (pc[1] == 0x11) {
+                jint limit = S2(pc + 2);
+                pc += 4;
+                if (lv[1].i <= limit) BRANCH(S2(pc + 1));
+                pc += 3;
+                break;
+            }
+            int limit = (jbyte)pc[2] + (pc[3] == 0xa3);
+            pc += 3;
+            if (lv[1].i >= limit) BRANCH(S2(pc + 1));
+            pc += 3;
+            break;
+        }
+        OP(0xfd): {
+            if (pc[2] == 0x35) {
+                Object *a = lv[0].ref;
+                jint i = pc[1] - 3;
+                pc += 2;
+                ARRAY_CHECK(a, i);
+                PUSH_I(ARRAY_DATA(a, jshort)[i]);
+                pc++;
+                break;
+            }
+            bool equal = lv[pc[1]].i == (jbyte)pc[3];
+            pc += 4;
+            if (equal == (*pc == 0x9f)) BRANCH(S2(pc + 1));
+            pc += 3;
+            break;
+        }
+        OP(0xfc): {
+            bool ge = lv[pc[1]].i >= lv[pc[3]].i;
+            pc += 4;
+            if (ge) BRANCH(S2(pc + 1));
+            pc += 3;
+            break;
+        }
 
         OP(0x2e): ALOAD(jint, PUSH_I); break;                      /* iaload */
         OP(0x2f): ALOAD(jlong, PUSH_L); break;                     /* laload */
@@ -626,15 +1014,16 @@ NJ_HOT void interp_run(Thread *t, int budget)
         /* Stores */
         OP(0x36): OP(0x38): OP(0x3a): lv[pc[1]] = *--sp; pc += 2; break;
         OP(0x37): OP(0x39): sp -= 2; lv[pc[1]] = sp[0]; lv[pc[1] + 1] = sp[1]; pc += 2; break;
-        OP(0x3b): OP(0x3c): OP(0x3d): OP(0x3e): lv[*pc - 0x3b] = *--sp; pc++; break;
+        OP(0x3b): OP(0x43): OP(0x4b): lv[0] = *--sp; pc++; break;
+        OP(0x3c): OP(0x44): OP(0x4c): lv[1] = *--sp; pc++; break;
+        OP(0x3d): OP(0x45): OP(0x4d): lv[2] = *--sp; pc++; break;
+        OP(0x3e): OP(0x46): OP(0x4e): lv[3] = *--sp; pc++; break;
         OP(0x3f): OP(0x40): OP(0x41): OP(0x42): {
             int n = *pc - 0x3f; sp -= 2; lv[n] = sp[0]; lv[n + 1] = sp[1]; pc++; break;
         }
-        OP(0x43): OP(0x44): OP(0x45): OP(0x46): lv[*pc - 0x43] = *--sp; pc++; break;
         OP(0x47): OP(0x48): OP(0x49): OP(0x4a): {
             int n = *pc - 0x47; sp -= 2; lv[n] = sp[0]; lv[n + 1] = sp[1]; pc++; break;
         }
-        OP(0x4b): OP(0x4c): OP(0x4d): OP(0x4e): lv[*pc - 0x4b] = *--sp; pc++; break;
 
         OP(0x4f): ASTORE(jint, POP_I); break;                      /* iastore */
         OP(0x50): ASTORE(jlong, POP_L); break;                     /* lastore */
@@ -809,13 +1198,47 @@ NJ_HOT void interp_run(Thread *t, int budget)
         OP(0xa5): { Object *b = POP_R(), *a = POP_R(); if (a == b) BRANCH(S2(pc + 1)); pc += 3; break; }
         OP(0xa6): { Object *b = POP_R(), *a = POP_R(); if (a != b) BRANCH(S2(pc + 1)); pc += 3; break; }
         OP(0xa7): BRANCH(S2(pc + 1));                             /* goto */
-        OP(0xca): {                                               /* sampling loop */
+        OP(0xfe): {
+#ifndef NJ_OPSTATS
+            if (pc[2] == 0x9b) {
+                budget = clear_run(pc, lv, budget);
+                if (lv[pc[1]].i < 0) { pc += 22; break; }
+            } else {
+                const uint8_t *end = pc + S2(pc + 5) + 1;
+                if (budget > 0 && lv[pc[1]].i < lv[pc[3]].i)
+                    budget = stretch_run(pc, end, lv, m->max_locals, budget);
+                if (lv[pc[1]].i >= lv[pc[3]].i) { pc = end + 3; break; }
+            }
+#endif
+            PUSH_I(lv[pc[1]].i);
+            pc += 2;
+            break;
+        }
+        OP(0xf3): {
             int offset = S2(pc + 1);
 #ifndef NJ_OPSTATS
             if (budget > 1)
-                budget = scan_run(pc + offset, pc, lv, m->max_locals, budget - 1) + 1;
+                budget = palette_run(pc + offset, pc, lv, cp, m->max_locals, budget - 1) + 1;
 #endif
             BRANCH(offset);
+        }
+        OP(0xca): {                                               /* sampling loop */
+#ifndef NJ_OPSTATS
+            if (budget > 0) {
+                const uint8_t *end = pc + pc[2];
+                budget = scan_run(pc, end, lv, m->max_locals, budget);
+                if (budget < 0) {
+                    budget = ~budget;
+                    pc = end + 3;
+                    break;
+                }
+            }
+#endif
+            /* Resume at the original loop test after its pre-decrement.
+             * Run any failing iteration in Java at its original PC. */
+            lv[pc[1]].i = (jint)((uint32_t)lv[pc[1]].i - 1);
+            pc += 3;
+            break;
         }
         /* Non-throwing local arithmetic. Use unsigned operations to retain
          * Java wraparound; each handler leaves the original PC layout intact. */
@@ -824,10 +1247,31 @@ NJ_HOT void interp_run(Thread *t, int budget)
         OP(0xcd): PUSH_I((jint)((uint32_t)lv[pc[1]].i * lv[pc[3]].i)); pc += 5; break;
         OP(0xce): *sp++ = lv[pc[1]]; *sp++ = lv[pc[3]]; pc += 4; break;
         OP(0xcf): lv[pc[3]] = lv[pc[1]]; pc += 4; break;
-        OP(0xd0): lv[pc[6]].i = (jint)((uint32_t)lv[pc[1]].i + lv[pc[3]].i); pc += 7; break;
-        OP(0xd1): lv[pc[6]].i = (jint)((uint32_t)lv[pc[1]].i - lv[pc[3]].i); pc += 7; break;
-        OP(0xd2): PUSH_I(lv[pc[1]].i >> (pc[3] & 31)); pc += 5; break;
-        OP(0xd3): PUSH_I((jint)((uint32_t)lv[pc[1]].i << (pc[3] & 31))); pc += 5; break;
+        OP(0xd0): {
+            uint32_t a = lv[pc[1]].i, b = lv[pc[3]].i;
+            lv[pc[6]].i = (jint)(pc[4] == 0x60 ? a + b : a - b);
+            pc += 7;
+            break;
+        }
+        OP(0xd2): {
+            jint v = lv[pc[1]].i;
+            pc += 2;
+            if (*pc != 0x99) {
+                if (*pc == 0x11) { v &= S2(pc + 1); pc += 4; }
+                else if (*pc == 0x10) { v &= (jbyte)pc[1]; pc += 3; }
+                else { v &= *pc - 3; pc += 2; }
+            }
+            if (!v) BRANCH(S2(pc + 1));
+            pc += 3;
+            break;
+        }
+        OP(0xd3): {
+            jint v = lv[pc[1]].i;
+            pc += 2;
+            if (*pc == 0x9b ? v < 0 : v != 0) BRANCH(S2(pc + 1));
+            pc += 3;
+            break;
+        }
         OP(0xd4): sp[-1].i = (jint)((uint32_t)sp[-1].i + lv[pc[1]].i); pc += 3; break;
         OP(0xd5): sp[-1].i = (jint)((uint32_t)sp[-1].i - lv[pc[1]].i); pc += 3; break;
         OP(0xd6): sp[-1].i = (jint)((uint32_t)sp[-1].i * lv[pc[1]].i); pc += 3; break;
@@ -841,10 +1285,42 @@ NJ_HOT void interp_run(Thread *t, int budget)
             pc += 12;
             break;
         }
-        OP(0xdb): sp[-1].i = scale_down(sp[-1].i, U2(pc + 1)); pc += 4; break;
+        OP(0xdb): {
+            jint i = lv[pc[1]].i;
+            Object *a = sp[-1].ref;
+            pc += 2;
+            ARRAY_CHECK(a, i);
+            if (*pc == 0x32) sp[-1].ref = ARRAY_DATA(a, Object *)[i];
+            else if (*pc == 0x33) sp[-1].i = ARRAY_DATA(a, jbyte)[i];
+            else if (*pc == 0x35) sp[-1].i = ARRAY_DATA(a, jshort)[i];
+            else sp[-1].i = ARRAY_DATA(a, jint)[i];
+            pc++;
+            break;
+        }
         OP(0xdc): lv[pc[1]] = *--sp; lv[pc[3]] = *--sp; pc += 4; break;
-        OP(0xdd): lv[pc[1]] = *--sp; *sp++ = lv[pc[3]]; pc += 4; break;
-        OP(0xde): sp[-1].i = (jint)((uint32_t)sp[-1].i + (jbyte)pc[1]); pc += 3; break;
+        OP(0xdd):
+            if (pc[2] == 0x36) {
+                lv[pc[3]] = lv[pc[1]];
+                lv[pc[7]] = lv[pc[5]];
+                lv[pc[11]] = lv[pc[9]];
+                pc += 12;
+            } else {
+                lv[pc[1]] = sp[-1];
+                sp[-1] = lv[pc[3]];
+                pc += 4;
+            }
+            break;
+        OP(0xde):
+            if (pc[2] == 0x1c) {
+                memcpy(sp, lv, 7 * sizeof *sp);
+                sp += 7;
+                pc += 10;
+                break;
+            }
+            sp -= 4;
+            memcpy(lv + pc[7], sp, 4 * sizeof *sp);
+            pc += 8;
+            break;
         OP(0xdf): sp[-1].i &= (jbyte)pc[1]; pc += 3; break;
         OP(0xa8):                                                  /* jsr */
             PUSH_I((jint)(pc + 3 - m->code));
@@ -887,9 +1363,11 @@ NJ_HOT void interp_run(Thread *t, int budget)
             int n = m->ret_slots;
             if (f->lock && !monitor_exit(t, f->lock))
                 THROW("java/lang/IllegalMonitorStateException", NULL);
-            if (m->name == S_clinit)
+            /* A class initializer is pushed by interp_ensure_init with
+             * no invoke instruction to skip. */
+            if (!f->ret_skip && m->name == S_clinit)
                 finish_clinit(m, true);
-            Slot *dst = f->locals;
+            Slot *dst = lv;
             if (n) {
                 dst[0] = sp[-n];
                 if (n == 2) dst[1] = sp[-1];
@@ -899,25 +1377,152 @@ NJ_HOT void interp_run(Thread *t, int budget)
                 t->state = TS_TERMINATED;
                 return;
             }
-            LOAD_FRAME();
+            /* The caller is the preceding frame. Its saved stack pointer
+             * is superseded by the returned value(s). */
+            --f;
+            m = f->m;
+            lv = f->locals;
+            cls = m->cls;
+            cp = cls->cp;
             sp = dst + n;
-            pc += skip;
+            pc = f->pc + skip;
             break;
         }
 
         /* Fields */
-        OP(0xb2): {                                                /* getstatic */
-            CPEntry *e = &cp[U2(pc + 1)];
-            if (e->resolved == CP_STATIC_SLOT) {
-                *sp++ = *e->v.static_slot;
+        OP(0xf1):
+            if (pc[3] == 0x11 || pc[4] == 0x2e) goto compact_static;
+            goto project;
+        OP(0xf5):
+        project: {
+            unsigned len = project_pair(pc, cp, lv);
+            if (!len) goto resolve_static;
+            pc += len;
+            break;
+        }
+        OP(0xf4): {
+            int a = pc[3] == 0x15, b = pc[8+a] == 0x15;
+            CPEntry *center = &cp[cp_index(pc + 1)], *scale = &cp[cp_index(pc + 5 + a)];
+            if (center->resolved != CP_STATIC_SLOT || scale->resolved != CP_STATIC_SLOT)
+                goto resolve_static;
+            jint depth = lv[b ? pc[9+a] : pc[8+a] - 0x1a].i;
+            if (!depth) goto resolve_static;
+            uint32_t coord = lv[a ? pc[4] : pc[3] - 0x1a].i;
+            jint product = (jint)(coord * scale->v.static_slot->i);
+            uint32_t offset = depth == -1 ? 0u - product : (uint32_t)(product / depth);
+            uint32_t origin = center->v.static_slot->i;
+            PUSH_I((jint)(pc[10+a+b] == 0x60 ? origin + offset : origin - offset));
+            pc += 11 + a + b;
+            break;
+        }
+        OP(0xf9): {
+            CPEntry *e = &cp[cp_index(pc + 1)];
+            if (e->resolved != CP_STATIC_SLOT) goto resolve_static;
+            Object *a = e->v.static_slot->ref;
+            unsigned i = lv[pc[3] - 0x1a].i;
+            if (!a || i >= (unsigned)ARRAY_LEN(a) || i + 1 >= (unsigned)ARRAY_LEN(a)) {
+                PUSH_R(a);
                 pc += 3;
                 break;
             }
-            goto resolve_static;
+            const jint *values = ARRAY_DATA(a, jint);
+            uint32_t first = values[i], delta = first - values[i + 1];
+            bool base = pc[5] == 0x60;
+            pc += 5 + base;
+            jint scaled = scale_down((jint)(delta * lv[pc[14]].i), U2(pc + 17));
+            if (base) sp[-1].i = (jint)(sp[-1].i + first - scaled);
+            else PUSH_I((jint)(first - scaled));
+            pc += 21;
+            break;
         }
+        OP(0xf0): {
+            CPEntry *e = &cp[cp_index(pc + 1)];
+            if (e->resolved != CP_STATIC_SLOT) goto resolve_static;
+            Object *a = e->v.static_slot->ref;
+            unsigned i = lv[pc[3] - 0x1a].i;
+            if (!a || i >= (unsigned)ARRAY_LEN(a) || i + 1 >= (unsigned)ARRAY_LEN(a)) {
+                PUSH_R(a);
+                pc += 3;
+                break;
+            }
+            const jint *values = ARRAY_DATA(a, jint);
+            uint32_t first = values[i], delta = first - values[i + 1];
+            /* Keep the operand offsets constant within each layout. A
+             * later component can read a local written by an earlier one. */
+#define COMPONENT(factor, dst, offset) do { \
+                jint product = (jint)(delta * lv[pc[factor]].i); \
+                lv[pc[dst]].i = (jint)(first + (offset) - scale_down(product, divisor)); \
+            } while (0)
+            if (pc[5] != 0x60) {
+                unsigned divisor = U2(pc + 22);
+                for (int k = 0; k < 3; k++, pc += 28)
+                    COMPONENT(19, 27, 0);
+            } else if (pc[27] != 0x60) {
+                unsigned divisor = U2(pc + 23);
+                COMPONENT(20, 28, POP_I());
+                pc += 29;
+                for (int k = 1; k < 3; k++, pc += 31)
+                    COMPONENT(22, 30, lv[pc[1]].i);
+            } else {
+                unsigned divisor = U2(pc + 23);
+                uint32_t offset = POP_I();
+                offset += POP_I();
+                COMPONENT(20, 29, offset);
+                pc += 30;
+                bool neg = pc[4] == 0x74;
+                for (int k = 1; k < 3; k++, pc += 34 + neg) {
+                    uint32_t v = lv[pc[3]].i;
+                    offset = lv[pc[1]].i + (neg ? 0u - v : v);
+                    COMPONENT(24 + neg, 33 + neg, offset);
+                }
+            }
+#undef COMPONENT
+            break;
+        }
+        OP(0xf2):
+        compact_static: {
+            CPEntry *e = &cp[cp_index(pc + 1)];
+            if (e->resolved != CP_STATIC_SLOT)
+                goto resolve_static;
+            if (pc[3] == 0x11) {
+                jint bits = e->v.static_slot->i & S2(pc + 4);
+                pc += 7;
+                if ((!bits) == (*pc == 0x99)) BRANCH(S2(pc + 1));
+                pc += 3;
+                break;
+            }
+            Object *a = e->v.static_slot->ref;
+            unsigned i = (unsigned)lv[*pc == 0xf2 ? pc[4] : pc[3] - 0x1a].i;
+            if (!a || i >= (unsigned)ARRAY_LEN(a)) {
+                PUSH_R(a);
+                pc += 3; /* ordinary array load reports the original fault PC */
+                break;
+            }
+            if (*pc == 0xf2) {
+                if (pc[5] == 0x32) {
+                    Object *item = ARRAY_DATA(a, Object *)[i];
+                    lv[pc[8]].ref = item;
+                    pc += 9;
+                    if (!item) BRANCH(S2(pc + 1));
+                    pc += 3;
+                    break;
+                }
+                PUSH_I(pc[5] == 0x35 ? ARRAY_DATA(a, jshort)[i] : ARRAY_DATA(a, jint)[i]);
+                pc += 6;
+            } else {
+                PUSH_I(ARRAY_DATA(a, jint)[i]);
+                pc += 5;
+            }
+            break;
+        }
+        OP(0xd1): /* initialized single-slot getstatic */
+            *sp++ = *cp[cp_index(pc + 1)].v.static_slot;
+            pc += 3;
+            break;
+        OP(0xb2):                                                   /* getstatic */
         OP(0xb3):                                                   /* putstatic */
         resolve_static: {
-            uint16_t idx = U2(pc + 1);
+            uint16_t idx = cp_index(pc + 1);
             CPEntry *e = &cp[idx];
             Slot *s;
             bool wide = false;
@@ -937,7 +1542,13 @@ NJ_HOT void interp_run(Thread *t, int budget)
                     e->resolved = CP_STATIC_SLOT;
                 }
             }
-            if (*pc == 0xb2) {
+            if (*pc != 0xb3) {
+#ifndef NJ_OPSTATS
+                /* The slot address is stable after initialization. Preserve
+                 * its index for any enclosing fused expression. */
+                if (*pc == 0xb2 && e->resolved == CP_STATIC_SLOT)
+                    m->code[pc - m->code] = 0xd1;
+#endif
                 *sp++ = s[0];
                 if (wide) *sp++ = s[1];
             } else {
@@ -951,7 +1562,7 @@ NJ_HOT void interp_run(Thread *t, int budget)
         OP(0xb5): {                                                 /* putfield */
             /* Keep the hot path in the constant pool: no field metadata
              * or descriptor loads after the first access. */
-            uint16_t idx = U2(pc + 1);
+            uint16_t idx = cp_index(pc + 1);
             CPEntry *e = &cp[idx];
             if (!e->resolved) {
                 SAVE_FRAME();
@@ -977,45 +1588,93 @@ NJ_HOT void interp_run(Thread *t, int budget)
         }
 
         /* Invocation */
-        OP(0xb6): OP(0xb7): OP(0xb8): OP(0xb9): {
-            uint8_t op = *pc;
-            int     skip = op == 0xb9 ? 5 : 3;
+        {
+            Method *tm;
+            Slot *args;
+            int skip;
+        OP(0xb8): {
+            CPEntry *e = &cp[cp_index(pc + 1)];
+            skip = 3;
+            if (e->resolved == CP_STATIC_CALL || e->resolved == CP_STATIC_SHORTCUT) {
+                tm = e->v.method;
+                args = sp - tm->arg_slots;
+                if (e->resolved == CP_STATIC_SHORTCUT) goto shortcut;
+                goto bytecode_call;
+            }
+            RESOLVE(tm, method, resolve_method);
+            ENSURE_INIT(tm->cls);
+            args = sp - tm->arg_slots;
+            /* Recursive calls from <clinit> cannot skip initialization
+             * checks until that initializer has completed successfully. */
+            if (tm->cls->state == CLS_INITIALIZED && tm->code &&
+                !(tm->access & (ACC_NATIVE | ACC_SYNCHRONIZED)))
+                e->resolved = tm->shortcut ? CP_STATIC_SHORTCUT : CP_STATIC_CALL;
+            goto invoke;
+        }
+        OP(0xb6): {
+            skip = 3;
+            RESOLVE(tm, method, resolve_method);
+            args = sp - tm->arg_slots;
+            Object *recv = args[0].ref;
+            NULL_CHECK(recv);
+            if (recv->cls == tm->cls) {
+#ifndef NJ_OPSTATS
+                /* An override can only apply to a different receiver class.
+                 * Even an inlined getter must fit its original Java frame. */
+                CPEntry *site = &cp[cp_index(pc + 1)];
+                if (site->resolved == CP_GETTER && budget > 0 &&
+                    t->depth < t->max_frames &&
+                    tm->max_locals + tm->max_stack <= t->stack_limit - args) {
+                    args[0] = FIELDS(recv)[site->field_offset];
+                    budget--;
+                    pc += 3;
+                    break;
+                }
+                if (!(tm->access & ACC_NATIVE) && tm->shortcut == CALL_GETTER) {
+                    CPEntry *field = &tm->cls->cp[cp_index(tm->code + 2)];
+                    if (field->resolved == 1) {
+                        site->field_offset = field->field_offset;
+                        site->resolved = CP_GETTER;
+                    }
+                }
+#endif
+                goto invoke;
+            }
+            Method *rm = tm;
+            if (rm->cls->flags & CF_INTERFACE)
+                tm = icache_lookup(pc, recv->cls, rm);
+            else if (!(rm->access & ACC_PRIVATE) && rm->vtable_index < recv->cls->vtable_len)
+                tm = recv->cls->vtable[rm->vtable_index];
+            goto check_target;
+        }
+        OP(0xb7): OP(0xb9): {
+            skip = *pc == 0xb9 ? 5 : 3;
             Method *rm;
             RESOLVE(rm, method, resolve_method);
-            SAVE_FRAME();
-            Method *tm = rm;
-            Slot   *args = sp - rm->arg_slots;
-
-            if (op == 0xb8) {                                       /* invokestatic */
-                ENSURE_INIT(rm->cls);
-            } else {
-                Object *recv = args[0].ref;
-                NULL_CHECK(recv);
-                if (op == 0xb6) {                                   /* invokevirtual */
-                    if (rm->cls->flags & CF_INTERFACE)
-                        tm = icache_lookup(pc, recv->cls, rm);
-                    else if (!(rm->access & ACC_PRIVATE) && rm->vtable_index < recv->cls->vtable_len)
-                        tm = recv->cls->vtable[rm->vtable_index];
-                } else if (op == 0xb9) {                            /* invokeinterface */
-                    tm = icache_lookup(pc, recv->cls, rm);
-                } else {                                            /* invokespecial */
-                    if (rm->name != S_init && !(rm->access & ACC_PRIVATE) &&
-                        (cls->access & ACC_SUPER) && cls->super &&
-                        rm->cls != cls && class_is_subclass(cls->super, rm->cls))
-                        tm = class_find_method(cls->super, rm->name, rm->desc);
-                }
-                if (!tm) {
-                    SAVE_FRAME();
-                    vm_throw_newf(t, "java/lang/IncompatibleClassChangeError", "%s.%s%s",
-                                  recv->cls->name, rm->name, rm->desc);
-                    goto exception;
-                }
+            tm = rm;
+            args = sp - rm->arg_slots;
+            Object *recv = args[0].ref;
+            NULL_CHECK(recv);
+            if (*pc == 0xb9) {
+                tm = icache_lookup(pc, recv->cls, rm);
+            } else if (rm->name != S_init && !(rm->access & ACC_PRIVATE) &&
+                       (cls->access & ACC_SUPER) && cls->super &&
+                       rm->cls != cls && class_is_subclass(cls->super, rm->cls)) {
+                tm = class_find_method(cls->super, rm->name, rm->desc);
             }
-
+        }
+        check_target:
+        if (!tm) {
+            SAVE_FRAME();
+            Method *target = cp[cp_index(pc + 1)].v.method;
+            vm_throw_newf(t, "java/lang/IncompatibleClassChangeError", "%s.%s%s",
+                          args[0].ref->cls->name, target->name, target->desc);
+            goto exception;
+        }
         invoke:
             if (tm->access & ACC_NATIVE) {
+                SAVE_FRAME();
                 if (!tm->native) {
-                    SAVE_FRAME();
                     vm_throw_newf(t, "java/lang/UnsatisfiedLinkError", "%s.%s%s",
                                   tm->cls->name, tm->name, tm->desc);
                     goto exception;
@@ -1072,15 +1731,71 @@ NJ_HOT void interp_run(Thread *t, int budget)
                 goto invoke;
             }
 
+        shortcut:
 #ifndef NJ_OPSTATS
             /* Preserve stack overflow and time-slice boundaries. A getter
              * takes its first trip through the normal field resolver. */
             if (tm->shortcut && budget > 0 && t->depth < t->max_frames &&
                 tm->max_locals + tm->max_stack <= t->stack_limit - args) {
-                if (tm->shortcut == CALL_GETTER) {
-                    CPEntry *e = &tm->cls->cp[U2(tm->code + 2)];
+                if (tm->shortcut == CALL_FORWARD) {
+                    CPEntry *e = &tm->cls->cp[cp_index(tm->code + tm->code_len - 3)];
+                    if (!e->resolved || !args[0].ref || !vm.try_leaf) goto normal_call;
+                    Method *target = e->v.method;
+                    if (target->cls != args[0].ref->cls || target->arg_slots != tm->arg_slots ||
+                        (target->access & (ACC_NATIVE | ACC_STATIC | ACC_SYNCHRONIZED)) != ACC_NATIVE ||
+                        target->ret_slots || !vm.try_leaf(target, args)) goto normal_call;
+                    budget--;
+                    sp = args;
+                    pc += skip;
+                    break;
+                } else if (tm->shortcut == CALL_GUARDED_GETTER) {
+                    int cost = guarded_getter(tm, args, t, budget);
+                    if (!cost) goto normal_call;
+                    budget -= cost - 1;
+                } else if (tm->shortcut == CALL_GETTER) {
+                    CPEntry *e = &tm->cls->cp[cp_index(tm->code + 2)];
                     if (e->resolved != 1 || !args[0].ref) goto normal_call;
                     args[0] = FIELDS(args[0].ref)[e->field_offset];
+                } else if (tm->shortcut == CALL_DIFFERENCE) {
+                    CPEntry *fields = tm->cls->cp;
+                    CPEntry *x = &fields[cp_index(tm->code + 2)], *y = &fields[cp_index(tm->code + 6)];
+                    if (x->resolved != 1 || y->resolved != 1 || !args[0].ref) goto normal_call;
+                    Slot *data = FIELDS(args[0].ref);
+                    args[0].i = (jint)((uint32_t)data[x->field_offset].i - data[y->field_offset].i);
+                } else if (tm->shortcut == CALL_TABLE_DEFAULT) {
+                    const uint8_t *p = tm->code;
+                    CPEntry *e = &tm->cls->cp[cp_index(p+1)];
+                    if (e->resolved != CP_STATIC_SLOT) goto normal_call;
+                    Object *table = e->v.static_slot->ref;
+                    if (!table || p[4] >= ARRAY_LEN(table)) goto normal_call;
+                    Object *row = ARRAY_DATA(table, Object *)[p[4]];
+                    int col = p[6]-3;
+                    if (!row || col >= ARRAY_LEN(row)) goto normal_call;
+                    jint value = ARRAY_DATA(row, jint)[col];
+                    if (value == (jbyte)p[11]) {
+                        col = p[23]-3;
+                        if (col >= ARRAY_LEN(row)) goto normal_call;
+                        value = ARRAY_DATA(row, jint)[col];
+                    }
+                    args[0].i = value;
+                } else if (tm->shortcut == CALL_LIMITS) {
+                    unsigned key = (uint32_t)args[0].i + 1;
+                    unsigned index = key < 7 ? (tm->limit_map >> (3 * key)) & 7 : 0;
+                    args[0].i = 0;
+                    if (index) {
+                        const uint8_t *p = tm->code + 11 * (index - 1);
+                        int op = p[8] - 0x9f;
+                        jint limit = (jbyte)p[7], value = args[1].i;
+                        bool test = op < 2 ? value == limit : op < 4 ? value < limit : value > limit;
+                        /* Only the last test branches to false. */
+                        args[0].i = test ^ (op & 1) ^ (11 * index + 11 > tm->code_len);
+                    }
+                } else if (tm->shortcut == CALL_LERP) {
+                    jint divisor = args[3].i;
+                    if (!divisor) goto normal_call;
+                    uint32_t start = args[0].i;
+                    jint v = (jint)((args[1].i - start) * args[2].i);
+                    args[0].i = (jint)(start + (divisor == -1 ? 0u - v : (uint32_t)(v / divisor)));
                 } else {
                     jint a = args[0].i;
                     if (tm->shortcut == CALL_ABS)
@@ -1095,20 +1810,24 @@ NJ_HOT void interp_run(Thread *t, int budget)
             }
         normal_call:
 #endif
+            SAVE_FRAME();
             if (!tm->code) {
-                SAVE_FRAME();
                 vm_throw_newf(t, "java/lang/AbstractMethodError", "%s.%s", tm->cls->name, tm->name);
                 goto exception;
             }
-            Object *lock = NULL;
+            Object *lock;
             if (tm->access & ACC_SYNCHRONIZED) {
                 lock = (tm->access & ACC_STATIC) ? class_mirror(tm->cls) : args[0].ref;
                 if (!lock) { vm_throw(t, vm.oom); goto exception; }
                 if (!monitor_enter(t, lock))
                     return;   /* blocked; the invoke runs again later */
+            } else {
+            bytecode_call:
+                lock = NULL;
+                f->pc = pc;
             }
             f->sp = args;
-            Frame *callee = push_frame(t, tm, args, lock, (uint8_t)skip);
+            Frame *callee = push_frame(t, f + 1, tm, args, lock, (uint8_t)skip);
             if (!callee) {
                 f->sp = sp;
                 if (lock)
@@ -1255,7 +1974,6 @@ NJ_HOT void interp_run(Thread *t, int budget)
 #undef OP
 #if defined(NJ_3DS) || defined(NJ_THREADED_DISPATCH)
         op_0xba: /* invokedynamic is outside CLDC */
-        illegal:
 #endif
         default:
             SAVE_FRAME();

@@ -47,7 +47,7 @@ bool ctr_log_save(const char *reason)
 {
     FILE *file = fopen("sdmc:/3ds/j2me/last-error.txt", "wb");
     if (!file) return false;
-    bool ok = fprintf(file, "Panama 1.7\n%s\n%s\n", log_jar, reason) >= 0 &&
+    bool ok = fprintf(file, "Panama 1.8\n%s\n%s\n", log_jar, reason) >= 0 &&
               fwrite(log_buf, 1, log_len, file) == (size_t)log_len;
     return fclose(file) == 0 && ok;
 }
@@ -378,6 +378,35 @@ static inline uint16_t box4(unsigned a, unsigned b, unsigned c, unsigned d)
     return (((rb + 0x1002) >> 2) & 0xf81f) | g | ((g >> 5) & 32);
 }
 
+static void reverse_screen(uint16_t *dst, const uint16_t *src, int count)
+{
+#if defined(__arm__) && !defined(__thumb__)
+    /* A 240-wide frame is a multiple of 20 pixels. Reverse the register
+     * order and the two pixels in each word without a staging buffer. */
+    if (!(((uintptr_t)dst | (uintptr_t)src) & 3) && count > 0 && count % 20 == 0) {
+        const uint16_t *end = src + count;
+        __asm__ volatile(
+            "1:\n\t"
+            ".rept 2\n\t"
+            "ldmia %[src]!, {r0-r4}\n\t"
+            "ror r5, r4, #16\n\t"
+            "ror r6, r3, #16\n\t"
+            "ror r7, r2, #16\n\t"
+            "ror r8, r1, #16\n\t"
+            "ror r9, r0, #16\n\t"
+            "stmdb %[dst]!, {r5-r9}\n\t"
+            ".endr\n\t"
+            "cmp %[src], %[end]\n\t"
+            "bne 1b"
+            : [src] "+&r"(src), [dst] "+&r"(dst)
+            : [end] "r"(end)
+            : "r0","r1","r2","r3","r4","r5","r6","r7","r8","r9","cc","memory");
+        return;
+    }
+#endif
+    while (count-- > 0) *--dst = *src++;
+}
+
 void pal_present(const uint16_t *px, int w, int h)
 {
     if (!session_active || out_w == 0 || w < 1 || h < 1)
@@ -413,17 +442,7 @@ void pal_present(const uint16_t *px, int w, int h)
     if (rotate && w == TOP_H && h == out_w && out_h == TOP_H) {
         /* For a native 240-wide portrait canvas the entire active area is
          * one reversed linear stream in the column-major top framebuffer. */
-        uint16_t *dst = fb + (ox + out_w) * TOP_H;
-        for (int i = 0; i < w*h; i += 8) {
-            uint32_t words[4];
-            memcpy(words, px + i, sizeof words);
-            dst -= 8;
-            for (int j = 0; j < 4; j++) {
-                uint32_t v = words[3-j];
-                v = (v >> 16) | (v << 16);
-                memcpy(dst + 2*j, &v, sizeof v);
-            }
-        }
+        reverse_screen(fb + (ox + out_w) * TOP_H, px, w*h);
     } else if (shrink) {
         int step = rotate ? 1 : w;
         for (int x = 0; x < out_w; x++) {
@@ -812,7 +831,7 @@ static void release_all(void)
 static void menu_draw(const CtrSettings *s, bool rotated)
 {
     UiScreen *u = ui_screen(UI_BOTTOM);
-    const int w = 34, h = s->show_fps ? 20 : 16;
+    const int w = 34, h = s->show_fps ? 22 : 16;
     const int x = (u->w - w) / 2;
     const int y = (u->h - h) / 2;
 
@@ -844,6 +863,7 @@ static void menu_draw(const CtrSettings *s, bool rotated)
         ui_printf(u, x+2, y+16, UI_TEXT, UI_PANEL, "Game %d  Video %d  DSP %d",
                   game_ms, video_ms, audio_ms);
         ui_printf(u, x+2, y+17, UI_TEXT, UI_PANEL, "Sync %d  Idle %d", wait_ms, idle_ms);
+        ui_text(u, x+2, y+19, UI_ACCENT, UI_PANEL, "R   Save thread report");
     }
 }
 
@@ -869,6 +889,17 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
         u32 k = hidKeysDown();
         if (k & (KEY_A | KEY_SELECT))
             break;
+        if ((k & KEY_R) && s->show_fps) {
+            char timing[128];
+            snprintf(timing, sizeof timing, "%d FPS; ms/frame: Game %d Video %d DSP %d Sync %d Idle %d",
+                     fps_value, game_ms, video_ms, audio_ms, wait_ms, idle_ms);
+            bool ok = ctr_save_threads(jar, timing);
+            menu_draw(s, rotated);
+            UiScreen *u = ui_screen(UI_BOTTOM);
+            ui_text(u, (u->w - 34) / 2 + 2, (u->h - 22) / 2 + 19, UI_ACCENT, UI_PANEL,
+                    ok ? "R   Saved threads.txt   " : "R   Could not save file ");
+            ui_present(UI_BOTTOM);
+        }
         if (k & KEY_L) {
             s->pointer = !s->pointer;
             ctr_settings_save(jar, s);
@@ -920,6 +951,12 @@ static void poll_hardware(void)
     if (now == last_poll_ms)
         return;
     last_poll_ms = now;
+
+    /* A busy game can run many VM slices without sleeping or presenting.
+     * Refill completed DSP buffers here too, before the 62 ms ring drains. */
+    uint64_t before = fps_on ? svcGetSystemTick() : 0;
+    ctr_audio_pump();
+    if (fps_on) audio_ticks += svcGetSystemTick() - before;
 
     if (!aptMainLoop()) {
         push_event(EV_QUIT, 0, 0);

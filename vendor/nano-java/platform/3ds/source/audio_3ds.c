@@ -21,7 +21,13 @@
 #define FRAMES   512                 /* per wave buffer: 15.6 ms */
 #define NBUFS    4                   /* 62.5 ms of queued audio */
 
+#if SYNTH_WAVE_LEN != 32 || MIX_RATE != 32768 || FRAMES % 4
+#error Update the waveform phase and unrolling in mix_frames
+#endif
+
 enum { CH_OFF, CH_WAVE, CH_NOISE, CH_PCM };
+
+typedef uint64_t Stereo;
 
 typedef struct {
     int            kind;
@@ -33,6 +39,8 @@ typedef struct {
     int            vol, pan;
     uint16_t       lfsr;
     int            noise_out;
+    bool           cycle_valid;
+    Stereo         cycle[SYNTH_WAVE_LEN];
 } Channel;
 
 static Channel     channels[SYNTH_CHANNELS];
@@ -58,6 +66,7 @@ static void hw_wave(int ch, const int8_t *data, int len, uint32_t rate, int vol,
     if (len < 1)
         len = 1;
     memcpy(c->wave, data, (size_t)len);
+    c->cycle_valid = false;
     c->kind = CH_WAVE;
     c->len = (uint32_t)len;
     c->pos = 0;
@@ -92,6 +101,8 @@ static void hw_pcm16(int ch, const int16_t *data, uint32_t samples, uint32_t rat
 
 static void hw_volume(int ch, int vol, int pan)
 {
+    if (channels[ch].vol != vol || channels[ch].pan != pan)
+        channels[ch].cycle_valid = false;
     channels[ch].vol = vol;
     channels[ch].pan = pan;
 }
@@ -118,67 +129,189 @@ static const SynthHw ctr_hw = {
 /* ------------------------------------------------------------------------ */
 /* Mixing                                                                   */
 
-static int next_sample(Channel *c)
+/* Add both channels with one ARM adds/adc pair. The signed low sum never
+ * exceeds 16 voices x 32768. Undo its sign extension once at output. */
+static Stereo stereo_sample(const Channel *c, int sample)
 {
-    int s = 0;
-    switch (c->kind) {
-    case CH_WAVE:
-        /* The synth normally supplies a fixed power-of-two waveform. */
-        s = c->wave[c->len == SYNTH_WAVE_LEN ?
-            (uint32_t)(c->pos >> 32) % SYNTH_WAVE_LEN : (uint32_t)(c->pos >> 32) % c->len] * 256;
-        break;
-    case CH_PCM:
-        if ((c->pos >> 32) >= c->len) {
-            c->kind = CH_OFF;
-            return 0;
-        }
-        s = c->pcm[c->pos >> 32];
-        break;
-    case CH_NOISE: {
-        uint64_t before = c->pos >> 32;
-        uint64_t after = (c->pos + c->step) >> 32;
-        for (uint64_t i = before; i < after; i++) {
-            int bit = c->lfsr & 1;
-            c->lfsr >>= 1;
-            if (bit)
-                c->lfsr ^= 0x6000;
-            c->noise_out = bit ? -0x7FFF : 0x7FFF;
-        }
-        s = c->noise_out;
-        break;
-    }
-    default:
-        return 0;
-    }
-    c->pos += c->step;
-    return s;
+    int32_t s = sample * c->vol / 127;
+    int32_t left = s * (127 - c->pan) / 127, right = s * c->pan / 127;
+    return ((uint64_t)right << 32) + left;
 }
 
-static void mix_frames(int16_t *out, uint32_t frames)
+static void mix_wave(
+    Stereo *restrict mix, const Stereo *restrict cycle, uint32_t phase, uint32_t step)
 {
-    /* Channel state can only change between buffers, apart from a PCM
-     * sample ending. Don't scan all 16 voices for each stereo sample. */
-    Channel *active[SYNTH_CHANNELS];
-    int count = 0;
-    for (int i = 0; i < SYNTH_CHANNELS; i++)
-        if (channels[i].kind != CH_OFF)
-            active[count++] = &channels[i];
-    if (!count) {
-        memset(out, 0, frames * 2 * sizeof *out);
+#if defined(__arm__) && !defined(__thumb__)
+    /* Each aligned doubleword is a packed stereo pair. The top five
+     * phase bits select an eight-byte entry in the waveform table. */
+    Stereo sum, sample;
+    uint32_t offset;
+    const Stereo *end = mix + FRAMES;
+    __asm__ volatile(
+        "1:\n\t"
+        ".rept 4\n\t"
+        "and %[off], %[mask], %[phase], lsr #24\n\t"
+        "ldrd %Q[sum], %R[sum], [%[dst]]\n\t"
+        "ldrd %Q[src], %R[src], [%[table], %[off]]\n\t"
+        "add %[phase], %[phase], %[step]\n\t"
+        "adds %Q[sum], %Q[sum], %Q[src]\n\t"
+        "adc %R[sum], %R[sum], %R[src]\n\t"
+        "strd %Q[sum], %R[sum], [%[dst]], #8\n\t"
+        ".endr\n\t"
+        "cmp %[dst], %[end]\n\t"
+        "bne 1b"
+        : [dst] "+&r"(mix), [phase] "+&r"(phase), [off] "=&r"(offset),
+          [sum] "=&r"(sum), [src] "=&r"(sample)
+        : [table] "r"(cycle), [step] "r"(step), [end] "r"(end), [mask] "r"(248)
+        : "cc", "memory");
+#else
+    for (int f = 0; f < FRAMES; f += 4) {
+        mix[f]     += cycle[phase >> 27]; phase += step;
+        mix[f + 1] += cycle[phase >> 27]; phase += step;
+        mix[f + 2] += cycle[phase >> 27]; phase += step;
+        mix[f + 3] += cycle[phase >> 27]; phase += step;
+    }
+#endif
+}
+
+static void mix_frames(int16_t *out)
+{
+    /* Single-threaded mixer. Keep the wide sums off the 3DS stack and
+     * clamp only after adding every voice, just like the scalar mixer. */
+    static Stereo mix[FRAMES];
+    bool active = false;
+    for (int i = 0; i < SYNTH_CHANNELS; i++) {
+        Channel *c = &channels[i];
+        if (c->kind == CH_OFF) continue;
+        if (c->kind == CH_WAVE && c->len == SYNTH_WAVE_LEN) {
+            /* Pitch changes only alter the phase increment. Reuse scaled
+             * samples until the waveform, gain or pan changes. */
+            if (!c->cycle_valid && c->vol) {
+                for (int j = 0; j < SYNTH_WAVE_LEN; j++)
+                    c->cycle[j] = stereo_sample(c, c->wave[j] * 256);
+                c->cycle_valid = true;
+            }
+            /* 32 samples and 27 fractional bits fit a word. step_for()
+             * always leaves at least 17 low bits zero, so this is exact. */
+            uint32_t phase = c->pos >> 5, step = c->step >> 5;
+            c->pos += c->step * FRAMES;
+            if (!c->vol) continue;
+            if (active) {
+                mix_wave(mix, c->cycle, phase, step);
+            } else {
+                /* The first voice can overwrite the previous block. */
+                for (int f = 0; f < FRAMES; f += 4) {
+                    mix[f]     = c->cycle[phase >> 27]; phase += step;
+                    mix[f + 1] = c->cycle[phase >> 27]; phase += step;
+                    mix[f + 2] = c->cycle[phase >> 27]; phase += step;
+                    mix[f + 3] = c->cycle[phase >> 27]; phase += step;
+                }
+                active = true;
+            }
+            continue;
+        }
+        if (!active) {
+            memset(mix, 0, sizeof mix);
+            active = true;
+        }
+        if (c->kind == CH_NOISE) {
+            /* A drum alternates between two opposite amplitudes. Both
+             * gain divisions round toward zero, so the signs are exact. */
+            Stereo level = stereo_sample(c, 0x7fff);
+            uint64_t pos = c->pos;
+            unsigned reg = c->lfsr;
+            int sign = c->noise_out / 0x7fff;
+            Stereo sample = !sign ? 0 : sign < 0 ? -level : level;
+            if (c->step <= UINT32_MAX && pos <= UINT64_MAX - c->step * FRAMES) {
+                /* At most one noise tick per output frame. Carry from
+                 * the fractional phase indicates exactly when to tick. */
+                uint32_t phase = pos, step = c->step;
+                for (int f = 0; f < FRAMES; f++) {
+                    phase += step;
+                    if (phase < step) {
+                        unsigned bit = reg & 1;
+                        reg = (reg >> 1) ^ (bit ? 0x6000 : 0);
+                        sign = bit ? -1 : 1;
+                        sample = bit ? -level : level;
+                    }
+                    mix[f] += sample;
+                }
+                pos += c->step * FRAMES;
+            } else if (c->step < (UINT64_C(14) << 32) &&
+                       pos <= UINT64_MAX - c->step * FRAMES) {
+                /* Faster drum pitches advance several ticks per sample.
+                 * Feedback enters bits 13 and 14, so up to 14 outgoing
+                 * bits are already known. Bit 14 holds the last sign. */
+                uint32_t phase = pos, step = c->step, whole = c->step >> 32;
+                for (int f = 0; f < FRAMES; f++) {
+                    phase += step;
+                    unsigned ticks = whole + (phase < step);
+                    unsigned bits = reg & ((1u << ticks) - 1);
+                    reg = (reg >> ticks) ^ ((bits ^ (bits << 1)) << (14 - ticks));
+                    mix[f] += (reg & 0x4000) ? -level : level;
+                }
+                sign = (reg & 0x4000) ? -1 : 1;
+                pos += c->step * FRAMES;
+            } else {
+                for (int f = 0; f < FRAMES; f++) {
+                    uint32_t first = pos >> 32;
+                    pos += c->step;
+                    uint32_t end = pos >> 32;
+                    for (uint32_t j = first; j < end; j++) {
+                        unsigned bit = reg & 1;
+                        reg = (reg >> 1) ^ (bit ? 0x6000 : 0);
+                        sign = bit ? -1 : 1;
+                    }
+                    if (sign) mix[f] += sign < 0 ? -level : level;
+                }
+            }
+            c->noise_out = sign * 0x7fff;
+            c->lfsr = reg;
+            c->pos = pos;
+        } else if (c->kind == CH_PCM) {
+            uint64_t pos = c->pos;
+            for (int f = 0; f < FRAMES; f++) {
+                uint32_t index = pos >> 32;
+                if (index >= c->len) {
+                    c->kind = CH_OFF;
+                    break;
+                }
+                mix[f] += stereo_sample(c, c->pcm[index]);
+                pos += c->step;
+            }
+            c->pos = pos;
+        } else {
+            /* Waveform shorter than the standard 32-sample cycle. */
+            for (int f = 0; f < FRAMES; f++) {
+                uint32_t index = (c->pos >> 32) % c->len;
+                mix[f] += stereo_sample(c, c->wave[index] * 256);
+                c->pos += c->step;
+            }
+        }
+    }
+    if (!active) {
+        memset(out, 0, FRAMES * 2 * sizeof *out);
         return;
     }
-    for (uint32_t f = 0; f < frames; f++) {
-        int32_t l = 0, r = 0;
-        for (int i = 0; i < count; i++) {
-            Channel *c = active[i];
-            int32_t s = next_sample(c) * c->vol / 127;
-            l += s * (127 - c->pan) / 127;
-            r += s * c->pan / 127;
-        }
-        l /= 4;
-        r /= 4;
+    for (int f = 0; f < FRAMES; f++) {
+        int32_t low = (int32_t)mix[f];
+        int32_t high = (int32_t)(mix[f] >> 32) + (low < 0);
+#if defined(__arm__) && !defined(__thumb__)
+        /* Sums fit in 20 signed bits, so the top two bits are 3 for
+         * negative values and 0 otherwise. Bias before ASR to truncate
+         * toward zero, then saturate both channels to signed PCM16. */
+        low += (uint32_t)low >> 30;
+        high += (uint32_t)high >> 30;
+        __asm__("ssat %0, #16, %0, asr #2\n\t"
+                "ssat %1, #16, %1, asr #2\n\t"
+                "pkhbt %0, %0, %1, lsl #16"
+                : "+&r"(low), "+r"(high) : : "cc");
+        memcpy(out + f * 2, &low, sizeof low);
+#else
+        int32_t l = low / 4, r = high / 4;
         out[f * 2 + 0] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
         out[f * 2 + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+#endif
     }
 }
 
@@ -200,7 +333,7 @@ static void fill_buffer(int index)
 {
     int16_t *dst = mixbuf + (size_t)index * FRAMES * 2;
     advance_synth(FRAMES);
-    mix_frames(dst, FRAMES);
+    mix_frames(dst);
     DSP_FlushDataCache(dst, FRAMES * 4u);
     ndspChnWaveBufAdd(0, &wb[index]);
     started = 1;
@@ -248,6 +381,12 @@ void ctr_audio_pump(void)
         return;
 
     if (!started) {
+        /* Don't put 62 ms of silence ahead of the first sound. */
+        int slot = 0;
+        while (slot < SYNTH_SLOTS && !synth_playing(slot))
+            slot++;
+        if (slot == SYNTH_SLOTS)
+            return;
         /* First pump (or after ctr_audio_silence): queue the whole buffer
          * ring in order. */
         for (int i = 0; i < NBUFS; i++)

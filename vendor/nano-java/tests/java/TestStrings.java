@@ -27,6 +27,20 @@ public class TestStrings {
         sb.delete(0, 1).deleteCharAt(0);
         System.out.println("[" + sb + "]");
 
+        StringBuffer label = new StringBuffer(16);
+        label.append("lap 1");
+        for (int i = 0; i < 128; i++) {
+            String snapshot = label.toString();
+            label.delete(0, label.length()).append("lap 2");
+            if (!snapshot.equals("lap 1") || label.capacity() != 16)
+                throw new RuntimeException("snapshot reuse");
+            snapshot = label.toString();
+            label.delete(1, 3).setLength(0);
+            label.append("lap 1");
+            if (!snapshot.equals("lap 2") || label.capacity() != 16)
+                throw new RuntimeException("snapshot delete");
+        }
+
         System.out.println(Integer.parseInt("-12345") + " " + Integer.parseInt("ff", 16) + " " + Integer.toHexString(-1));
         System.out.println(Integer.toString(255, 2) + " " + Integer.toOctalString(8) + " " + Integer.toBinaryString(10));
         System.out.println(Long.parseLong("-9223372036854775808") + " " + Long.toString(Long.MIN_VALUE, 16));

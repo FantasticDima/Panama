@@ -2,6 +2,10 @@ import javax.microedition.lcdui.Graphics;
 import javax.microedition.lcdui.Image;
 
 public class GraphicsStateTest {
+    static void fill(Graphics g, int x, int y, int w, int h) {
+        g.fillRect(x, y, w, h);
+    }
+
     public static void main(String[] args) {
         Image image = Image.createImage(8, 8);
         Graphics g = image.getGraphics();
@@ -13,7 +17,15 @@ public class GraphicsStateTest {
         if (g.getColor() != 0xff0000 || g.getClipX() != 1 || g.getClipY() != 1 ||
             g.getClipWidth() != 3 || g.getClipHeight() != 3)
             throw new RuntimeException("translated clip");
-        g.fillRect(-2, -1, 8, 8);
+        fill(g, -2, -1, 8, 8);
+        g.setColor(0, 0, 255);
+        fill(g, -2, -1, 8, 8);
+        g.setColor(0xff0000);
+        fill(g, -2, -1, 8, 8);
+        try {
+            fill(null, -2, -1, 8, 8);
+            throw new RuntimeException("null receiver");
+        } catch (NullPointerException expected) {}
         g.clipRect(0, 0, -1, 4);
         g.setColor(0, 0, 255);
         g.fillRect(-2, -1, 8, 8);

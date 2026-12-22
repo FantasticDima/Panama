@@ -126,6 +126,11 @@ typedef struct CPEntry {
 } CPEntry;
 
 enum { CP_STATIC_SLOT = 3 }; /* initialized single-slot static field */
+enum {
+    CP_STATIC_CALL = 4, /* initialized, unsynchronized bytecode method */
+    CP_STATIC_SHORTCUT, /* initialized method with an inline handler */
+    CP_GETTER           /* exact receiver class: field_offset is cached */
+};
 
 typedef struct ExcEntry {
     uint16_t start, end, handler, catch_type;
@@ -166,7 +171,10 @@ struct Method {
     LineEntry      *lines;
     union {
         NativeFn    native;   /* ACC_NATIVE */
-        uint8_t     shortcut; /* bytecode methods only */
+        struct {              /* bytecode methods only */
+            unsigned shortcut : 8;
+            unsigned limit_map : 24; /* comparison indices or membership mask + length */
+        };
     };
 };
 
@@ -309,6 +317,9 @@ typedef struct VM {
     Object *oom;              /* preallocated OutOfMemoryError */
 
     jlong   start_ms;
+    /* Optional leaf calls: success must not allocate, throw or yield.
+     * A false result leaves arguments and VM state untouched. */
+    bool (*try_leaf)(Method *target, Slot *args);
 } VM;
 
 extern VM vm;

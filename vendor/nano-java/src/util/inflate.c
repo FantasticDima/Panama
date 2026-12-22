@@ -5,6 +5,9 @@
  * references read straight from the output buffer.
  */
 #include "inflate.h"
+#ifdef NJ_3DS
+#include "../../platform/3ds/source/ctr_platform.h"
+#endif
 
 #include <string.h>
 
@@ -23,6 +26,8 @@ typedef struct {
 typedef struct {
     uint16_t count[MAXBITS + 1];
     uint16_t symbol[288];
+    uint16_t fast[256]; /* low nibble = bits consumed, zero for fallback */
+    uint16_t first9, index9;
 } Huff;
 
 static inline int bits(State *s, int need)
@@ -41,11 +46,19 @@ static inline int bits(State *s, int need)
     return (int)(val & ((1u << need) - 1));
 }
 
-static int decode(State *s, const Huff *h)
+static int decode_long(State *s, const Huff *h)
 {
-    int code = 0, first = 0, index = 0;
-    for (int len = 1; len <= MAXBITS; len++) {
+    /* A missed lookup rules out all codes of length 1 through 8. Reverse
+     * that prefix once, then resume the canonical walk at length 9. */
+    unsigned prefix = bits(s, 8);
+    if (s->err) return -1;
+    prefix = ((prefix & 0x55) << 1) | ((prefix >> 1) & 0x55);
+    prefix = ((prefix & 0x33) << 2) | ((prefix >> 2) & 0x33);
+    int code = ((prefix & 15) << 5) | (prefix >> 3 & 30);
+    int first = h->first9, index = h->index9;
+    for (int len = 9; len <= MAXBITS; len++) {
         code |= bits(s, 1);
+        if (s->err) return -1;
         int count = h->count[len];
         if (code - count < first)
             return h->symbol[index + (code - first)];
@@ -53,16 +66,40 @@ static int decode(State *s, const Huff *h)
         first += count;
         first <<= 1;
         code <<= 1;
-        if (s->err)
-            return -1;
     }
     return -1;
+}
+
+static inline int decode(State *s, const Huff *h)
+{
+    /* Peek without consuming a byte belonging to a following stored block.
+     * At EOF a short final code can still fit in the buffered bits. */
+    uint32_t v = s->bitbuf;
+    if (s->bitcnt < 8 && s->src != s->src_end)
+        v |= (uint32_t)*s->src << s->bitcnt;
+    unsigned entry = h->fast[v & 255];
+    int len = entry & 15;
+    if (!len)
+        return decode_long(s, h);
+    if (len > s->bitcnt) {
+        if (s->src == s->src_end)
+            return -1;
+        s->src++;
+        s->bitcnt += 8;
+    } else {
+        v = s->bitbuf;
+    }
+    s->bitbuf = v >> len;
+    s->bitcnt -= len;
+    return entry >> 4;
 }
 
 /* Returns <0 if over-subscribed, 0 if complete, >0 if incomplete. */
 static int build(Huff *h, const uint8_t *length, int n)
 {
     uint16_t offs[MAXBITS + 1];
+    memset(h->fast, 0, sizeof h->fast);
+    h->first9 = h->index9 = 0;
     memset(h->count, 0, sizeof h->count);
     for (int i = 0; i < n; i++)
         h->count[length[i]]++;
@@ -81,6 +118,20 @@ static int build(Huff *h, const uint8_t *length, int n)
     for (int i = 0; i < n; i++)
         if (length[i])
             h->symbol[offs[length[i]]++] = (uint16_t)i;
+    /* Canonical codes arrive most significant bit first in a little-endian
+     * bit stream. Replicate each short code over all possible suffixes. */
+    unsigned code = 0, index = 0;
+    for (int len = 1; len <= 8; len++, code <<= 1) {
+        for (int i = 0; i < h->count[len]; i++, code++, index++) {
+            unsigned rev = 0;
+            for (int j = 0; j < len; j++)
+                rev = (rev << 1) | ((code >> j) & 1);
+            for (unsigned k = rev; k < 256; k += 1u << len)
+                h->fast[k] = (uint16_t)((h->symbol[index] << 4) | len);
+        }
+    }
+    h->first9 = (uint16_t)code;
+    h->index9 = (uint16_t)index;
     return left;
 }
 
@@ -121,7 +172,18 @@ static const uint8_t dext[30] = {
 
 static int codes(State *s, const Huff *lencode, const Huff *distcode)
 {
+#ifdef NJ_3DS
+    /* Large JAR entries can keep a single native call busy for longer
+     * than the DSP ring. Refill it without re-entering the Java scheduler. */
+    unsigned remaining = 4096;
+#endif
     for (;;) {
+#ifdef NJ_3DS
+        if (!--remaining) {
+            ctr_audio_pump();
+            remaining = 4096;
+        }
+#endif
         int sym = decode(s, lencode);
         if (sym < 0 || s->err)
             return -1;
@@ -243,6 +305,9 @@ int32_t nj_inflate(uint8_t *dst, uint32_t dst_len,
 
     int last;
     do {
+#ifdef NJ_3DS
+        if (dst_len >= 4096) ctr_audio_pump();
+#endif
         last = bits(&s, 1);
         int type = bits(&s, 2);
         if (s.err)
