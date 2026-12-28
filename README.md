@@ -57,10 +57,9 @@ The library no longer stops at 64 games. Use **Up/Down** to scroll, **L/R**
 to skip 10 games or **Left/Right** to skip 100. Press **A** to play, **X**
 for settings, **START** to rescan the folder and **B** to exit.
 
-In a game, use the D-pad, Circle Pad or C-stick for directions, **A** for
+In a game, use the D-pad or Circle Pad for directions, **A** for
 fire, **START** and **B** for the left and right soft keys, **X** for `5`,
-**Y** for `0`, and **L**/**R** for `*`/`#`. On supported models, **ZL** and
-**ZR** send key codes `-8` and `-10`.
+**Y** for `0`, and **L**/**R** for `*`/`#`.
 
 The touch screen starts in **keypad** mode. For touch-driven games, press
 **SELECT**, then **L** to switch to **pointer** mode. The bottom screen
@@ -79,13 +78,30 @@ to `sdmc:/3ds/j2me/threads.txt`. Attach it to your bug report.
 
 <img src="docs/previews/Panama-keypad.png" width="320" alt="Phone keypad with a sample Wi-Fi connection and FPS display">
 
+## Button mapping
+
+Panama saves a separate layout for each game. Press **X** twice in the
+library, or **SELECT** then **START** while playing.
+
+![Pause menu, default controls, a custom layout and the sideways preset](docs/previews/Panama-v1.9-controls.png)
+
+Use **Up/Down** to pick a button or a D-pad or Circle Pad direction.
+Use **Left/Right** to assign a phone key or disable the input. **SELECT**
+always opens the pause menu.
+
+Press **X** for the sideways preset. ABXY control movement and the D-pad
+takes over the usual ABXY actions. **Auto** directions follow screen
+rotation; directions you assign stay fixed.
+
+Press **A** to reset one button or **Y** to reset them all. Press **B** to
+go back. If you opened the editor from the library, press **B** again to
+save and leave settings.
+
 ## Per-game settings
 
 Press **X** in the library. Use **Left/Right** to change a value, **Y** to
 restore defaults, and **B** to save and go back. You can also edit
 `Game.jar.ini` beside the jar.
-
-![Per-game settings and the pause menu](docs/previews/Panama-options.png)
 
 ```ini
 width=240
@@ -149,7 +165,7 @@ file before another failure replaces it.
 - **Camera:** `capture://video` and `capture://image` support 320×240 PNG
   snapshots from the outer camera. There is no live viewfinder or recording.
 - **Analog input:** applications written for Panama can read raw Circle Pad
-  and C-stick axes through `nanojava.Analog`. Existing games get arrow keys.
+  axes through `nanojava.Analog`. Games get arrow keys by default.
 
 The host tests cover the runtime, file operations and Wi-Fi loopback.
 Camera capture, stereoscopic depth and two-console play still need testing
