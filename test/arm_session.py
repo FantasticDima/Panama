@@ -28,6 +28,7 @@ parser.add_argument('--frames', type=int, default=5)
 parser.add_argument('--runs', type=int, default=1)
 parser.add_argument('--soft-key', action='store_true')
 parser.add_argument('--profile', action='store_true')
+parser.add_argument('--controls', action='store_true', help='exercise the button editor and phone key events')
 parser.add_argument('--tone', action='store_true', help='require non-silent mixer output before exit')
 opt = parser.parse_args()
 if opt.frames < 1 or opt.runs < 1:
@@ -145,7 +146,7 @@ def sdk(uc, pc, size, name):
         audio_end = 0
     elif name == 'gfxGetFramebuffer':
         value = BOTTOM if read(r0) else TOP
-    elif name == 'gfxScreenSwapBuffers' and not read(r0):
+    elif name == 'gfxScreenSwapBuffers' and not read(r0) and not opt.controls:
         frames += 1
         crc = zlib.crc32(cpu.mem_read(TOP, 400*240*2))
         print(f'frame {frames}: {instructions-previous:,} ARM instructions, CRC {crc:08x}', flush=True)
@@ -161,6 +162,14 @@ def sdk(uc, pc, size, name):
         write(r1, value >> 32)
     elif name == 'svcSleepThread':
         clock += max(1, read(r0) // 1000000)
+    elif opt.controls and name == 'hidKeysHeld':
+        value = held
+    elif opt.controls and name == 'hidKeysDown':
+        value = next(menu_keys)
+    elif opt.controls and name == 'hidCircleRead':
+        cpu.mem_write(read(r0), struct.pack('<hh', *circle))
+    elif opt.controls and name == 'hidTouchRead':
+        cpu.mem_write(read(r0), struct.pack('<HH', 160, 100))  # keypad 5
     elif name == 'hidKeysHeld' and frames >= opt.frames:
         value = 2 if opt.soft_key else 4
     elif name == 'hidKeysDown':
@@ -194,7 +203,7 @@ for name in """__getreent _sbrk_r __malloc_lock __malloc_unlock __syscall_lock_a
     __syscall_lock_release __syscall_lock_acquire_recursive __syscall_lock_release_recursive
     zip_open_file aptMainLoop gfxGetFramebuffer gfxFlushBuffers gfxScreenSwapBuffers
     gfxSet3D GSPGPU_FlushDataCache gspIsPresentPending gspWaitForEvent svcGetSystemTick
-    osGetTime svcSleepThread hidScanInput hidKeysHeld hidKeysDown hidCircleRead irrstCstickRead
+    osGetTime svcSleepThread hidScanInput hidKeysHeld hidKeysDown hidCircleRead
     hidTouchRead pal_console_write pal_fatal""".split():
     addr = symbols[name]
     cpu.hook_add(UC_HOOK_CODE, sdk, name, addr, addr)
@@ -216,6 +225,85 @@ if opt.tone:
         cpu.hook_add(UC_HOOK_CODE, sdk, name, addr, addr)
     call('ctr_audio_init')
 call('ctr_settings_defaults', SETTINGS)
+if opt.controls:
+    # Run the actual linked editor, settings parser and input queue. Mock
+    # only file I/O and HID, including buttons held while leaving the menu.
+    held, circle, menu_keys = 0, (0, 0), iter(())
+    A, B, SELECT, START, RIGHT, LEFT, UP, DOWN, R, L, X, Y = (1 << i for i in range(12))
+    TOUCH = 1 << 20
+    lines, saved = [], []
+
+    def cstring(addr):
+        return bytes(cpu.mem_read(addr, 96)).split(b'\0')[0]
+
+    def ini_io(uc, pc, size, name):
+        value = 0
+        if name == 'fopen':
+            assert cstring(read(r0)) == b'test.jar.ini'
+            value = 0x370000
+            if cstring(read(r1)) == b'w':
+                saved.clear()
+        elif name == 'fgets' and lines:
+            value = read(r0)
+            cpu.mem_write(value, lines.pop(0) + b'\0')
+        elif name == 'fprintf' and cstring(read(r1)).startswith(b'map_'):
+            saved.append(cstring(read(r1)) % (cstring(read(UC_ARM_REG_R2)), cstring(read(UC_ARM_REG_R3))))
+        write(r0, value)
+        write(UC_ARM_REG_PC, read(UC_ARM_REG_LR))
+
+    for name in ('fopen', 'fclose', 'fgets', 'fprintf', 'fwrite'):
+        cpu.hook_add(UC_HOOK_CODE, ini_io, name, symbols[name], symbols[name])
+
+    def check(keys, *expected, pad=(0, 0), menu=()):
+        global held, circle, menu_keys, clock
+        held, circle, menu_keys = keys, pad, iter(menu)
+        clock += 5
+        events = []
+        while True:
+            call('pal_poll_event', FAILED)
+            if not read(r0):
+                break
+            events.append(struct.unpack('<ii', cpu.mem_read(FAILED, 8)))
+        assert events == list(expected), (keys, pad, events, expected)
+        assert not list(menu_keys)
+
+    call('ctr_session_start', SETTINGS, NAME)
+    check(RIGHT, (1, -1))  # default rotation
+    check(RIGHT, pad=(100, 0))
+    check(0, pad=(100, 0))
+    check(0, (2, -1))
+    check(X, (1, 53))
+    check(X | TOUCH)
+    check(TOUCH)
+    check(0, (2, 53))
+    check(A, (1, -5))
+    check(SELECT | A, (2, -5), (7, 0), menu=(START, X, B, A))
+    check(A)  # held through resume: no phantom press or release
+    check(0)
+    check(A | RIGHT, (1, -1), (1, -5))
+    check(0, (2, -1), (2, -5))
+    assert b'map_a=up\n' in saved and b'map_right=fire\n' in saved
+    lines[:] = saved + [b'map_b=off\n', b'map_pad_left=9\n', b'map_r=bad\n', b'rotate=off\n']
+    call('ctr_settings_load', NAME, SETTINGS)
+    call('ctr_session_apply', SETTINGS)
+    check(A | B | R, (1, -1), (1, 35))
+    check(0, (2, -1), (2, 35))
+    check(0, (1, 57), pad=(-100, 0))
+    check(0, (2, 57))
+    check(SELECT, (7, 0), menu=(START, Y, LEFT, B, A))
+    assert saved == [b'map_a=off\n']
+    check(A)
+    check(0)
+    check(SELECT, (7, 0), menu=(START, A, B, A))
+    assert not saved
+    check(TOUCH, (1, 53))
+    check(0, (2, 53))
+    check(A, (1, -5))
+    check(0, (2, -5))
+    check((1 << 14) | (1 << 15))  # unsupported shoulder bits
+    print('PASS: ARM remapping, persistence, sideways, rotation, shared keys and menu transitions')
+    raise SystemExit(0)
+
 for _ in range(opt.runs):
     frames = menu = mixed = 0
     heard = False
