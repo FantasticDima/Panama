@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "controls.h"
 
 /* Directory scanned for MIDlet suites, and where save data goes. */
 #define CTR_APP_DIR  "sdmc:/3ds/j2me/apps"
@@ -24,11 +25,13 @@ typedef struct CtrSettings {
     int font_scale, image_scale;
     int room;
     int  volume;    /* 0-100, kept for the audio backend */
+    uint8_t mapping[BTN_COUNT];
 } CtrSettings;
 
 void ctr_settings_defaults(CtrSettings *s);
 void ctr_settings_load(const char *jar, CtrSettings *s);
 void ctr_settings_save(const char *jar, const CtrSettings *s);
+void ctr_edit_controls(CtrSettings *s, bool paused);
 char *ctr_read_jad(const char *path);
 int ctr_font_scale(void);
 int ctr_image_scale(void);

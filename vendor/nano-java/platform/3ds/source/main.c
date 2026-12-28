@@ -706,7 +706,7 @@ static void draw_settings(const AppEntry *a, const CtrSettings *s, int cursor)
         ui_text_right(u, x + w - 3, ry, sel ? UI_SEL_FG : UI_WHITE, bg, value);
     }
 
-    ui_text(u, x + 2, y + 26, UI_DIM, UI_PANEL, "Y defaults   B save & back");
+    ui_text(u, x + 2, y + 26, UI_DIM, UI_PANEL, "X controls  Y defaults  B save");
 }
 
 static void edit_settings(AppEntry *a)
@@ -732,6 +732,10 @@ static void edit_settings(AppEntry *a)
 
         if (k & (KEY_B | KEY_A))
             break;
+        if (k & KEY_X) {
+            ctr_edit_controls(&s, false);
+            continue;
+        }
         if (k & KEY_Y) {
             ctr_settings_defaults(&s);
             if (a->hint_w) {

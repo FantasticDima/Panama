@@ -47,7 +47,7 @@ bool ctr_log_save(const char *reason)
 {
     FILE *file = fopen("sdmc:/3ds/j2me/last-error.txt", "wb");
     if (!file) return false;
-    bool ok = fprintf(file, "Panama 1.8\n%s\n%s\n", log_jar, reason) >= 0 &&
+    bool ok = fprintf(file, "Panama 1.9\n%s\n%s\n", log_jar, reason) >= 0 &&
               fwrite(log_buf, 1, log_len, file) == (size_t)log_len;
     return fclose(file) == 0 && ok;
 }
@@ -251,7 +251,7 @@ static unsigned     fps_frames;
 static const char  *session_jar;
 static int mirror_w, mirror_h, mirror_x, mirror_y;
 static int mirror_col[320], mirror_row[TOP_H];
-static int axes[4];
+static int axes[2];
 static int wifi_status;
 static void reset_input(void);
 
@@ -726,21 +726,36 @@ static void push_event(int type, int a, int b)
 }
 
 static u32  prev_held;
-static bool pad_dir[4];        /* up, down, left, right */
+static u32 blocked, active_actions;
 static bool touching;
 static bool touch_consumed;
 static uint64_t last_poll_ms;
 static bool pointing;
 static int pointer_x, pointer_y;
 
+/* Keep the original analog threshold, independent of libctru's digital
+ * Circle Pad flags. Only these two axes are exposed to Java. */
+static u32 read_buttons(void)
+{
+    circlePosition cp = {0, 0};
+    hidCircleRead(&cp);
+    axes[0] = cp.dx;
+    axes[1] = cp.dy;
+    u32 held = hidKeysHeld() & ~(KEY_CPAD_UP | KEY_CPAD_DOWN | KEY_CPAD_LEFT | KEY_CPAD_RIGHT);
+    if (cp.dy > 55) held |= KEY_CPAD_UP;
+    if (cp.dy < -55) held |= KEY_CPAD_DOWN;
+    if (cp.dx < -55) held |= KEY_CPAD_LEFT;
+    if (cp.dx > 55) held |= KEY_CPAD_RIGHT;
+    return held;
+}
+
 static void reset_input(void)
 {
     q_head = q_tail = 0;
-    prev_held = hidKeysHeld();
+    blocked = prev_held = read_buttons();
+    active_actions = 0;
     touching = touch_consumed = (prev_held & KEY_TOUCH) != 0;
     pointing = false;
-    memset(axes, 0, sizeof axes);
-    memset(pad_dir, 0, sizeof pad_dir);
 }
 
 static void pointer_release(void)
@@ -774,56 +789,41 @@ static void pointer_move(int x, int y)
     pointer_y = cy;
 }
 
-static const struct {
-    u32 mask;
-    int code;
-} physical_keys[] = {
-    {KEY_DUP,    -1},
-    {KEY_DDOWN,  -2},
-    {KEY_DLEFT,  -3},
-    {KEY_DRIGHT, -4},
-    {KEY_A,      -5},
-    {KEY_B,      -7},
-    {KEY_START,  -6},
-    {KEY_X,      53},
-    {KEY_Y,      48},
-    {KEY_L,      42},
-    {KEY_R,      35},
-    {KEY_ZL,     -8},
-    {KEY_ZR,    -10},
-};
-#define N_PHYSICAL ((int)(sizeof physical_keys / sizeof physical_keys[0]))
-
-/* When the canvas is turned the D-pad follows the picture: pressing right
- * moves towards the top of the canvas, and so on. */
-static int turn_key(int code)
+/* Compare phone keys, not buttons. If a button and the touch keypad both
+ * hold 5, Java sees one press and a release only when both are lifted. */
+static void update_actions(u32 held)
 {
-    if (!rotate)
-        return code;
-    switch (code) {
-    case -1: return -3;   /* screen up    = canvas left  */
-    case -2: return -4;   /* screen down  = canvas right */
-    case -3: return -2;   /* screen left  = canvas down  */
-    case -4: return -1;   /* screen right = canvas up    */
-    default: return code;
+    static const uint8_t turned[] = {MAP_LEFT, MAP_RIGHT, MAP_DOWN, MAP_UP};
+    u32 next = 0;
+    for (int i = 0; i < BTN_COUNT; i++) {
+        if (!(held & ctr_buttons[i].mask)) continue;
+        int action = settings.mapping[i];
+        if (action == MAP_DEFAULT) {
+            action = ctr_buttons[i].normal;
+            if (rotate && action >= MAP_UP && action <= MAP_RIGHT)
+                action = turned[action - MAP_UP];
+        }
+        if (action != MAP_OFF) next |= 1u << action;
     }
+    if (touch_code) {
+        for (int i = 1; i < MAP_COUNT; i++)
+            if (ctr_actions[i].code == touch_code) next |= 1u << i;
+    }
+    u32 changed = active_actions ^ next;
+    while (changed) {
+        unsigned action = __builtin_ctz(changed);
+        push_event(next & (1u << action) ? EV_KEY_DOWN : EV_KEY_UP,
+                   ctr_actions[action].code, 0);
+        changed &= changed - 1;
+    }
+    active_actions = next;
 }
 
 static void release_all(void)
 {
     pointer_release();
-    for (int i = 0; i < N_PHYSICAL; i++)
-        if (prev_held & physical_keys[i].mask)
-            push_event(EV_KEY_UP, turn_key(physical_keys[i].code), 0);
-    for (int d = 0; d < 4; d++) {
-        if (pad_dir[d])
-            push_event(EV_KEY_UP, turn_key(-1 - d), 0);
-        pad_dir[d] = false;
-    }
-    if (touch_code) {
-        push_event(EV_KEY_UP, touch_code, 0);
-        touch_code = 0;
-    }
+    touch_code = 0;
+    update_actions(0);
     touch_soft = 0;
     show_touch_cell = -1;
 }
@@ -831,7 +831,7 @@ static void release_all(void)
 static void menu_draw(const CtrSettings *s, bool rotated)
 {
     UiScreen *u = ui_screen(UI_BOTTOM);
-    const int w = 34, h = s->show_fps ? 22 : 16;
+    const int w = 34, h = s->show_fps ? 24 : 18;
     const int x = (u->w - w) / 2;
     const int y = (u->h - h) / 2;
 
@@ -855,15 +855,17 @@ static void menu_draw(const CtrSettings *s, bool rotated)
     ui_text(u, x + 6, y + 11, UI_TEXT, UI_PANEL, "Touch screen");
     ui_text_right(u, x + w - 3, y + 11, UI_SEL_BG, UI_PANEL,
                   s->pointer ? "pointer" : "keypad");
-    ui_hline(u, x + 1, y + 12, w - 2, UI_H, UI_DIM, UI_PANEL);
-    ui_printf(u, x + 2, y + 13, UI_DIM, UI_PANEL, "%dx%d  %s", s->w, s->h,
+    ui_text(u, x + 2, y + 13, UI_ACCENT, UI_PANEL, "START");
+    ui_text(u, x + 9, y + 13, UI_TEXT, UI_PANEL, "Button mapping");
+    ui_hline(u, x + 1, y + 14, w - 2, UI_H, UI_DIM, UI_PANEL);
+    ui_printf(u, x + 2, y + 15, UI_DIM, UI_PANEL, "%dx%d  %s", s->w, s->h,
               s->rotate < 0 ? "auto rotate" : "rotate fixed");
     if (s->show_fps) {
-        ui_printf(u, x+2, y+15, UI_ACCENT, UI_PANEL, "%d FPS   ms/frame", fps_value);
-        ui_printf(u, x+2, y+16, UI_TEXT, UI_PANEL, "Game %d  Video %d  DSP %d",
+        ui_printf(u, x+2, y+17, UI_ACCENT, UI_PANEL, "%d FPS   ms/frame", fps_value);
+        ui_printf(u, x+2, y+18, UI_TEXT, UI_PANEL, "Game %d  Video %d  DSP %d",
                   game_ms, video_ms, audio_ms);
-        ui_printf(u, x+2, y+17, UI_TEXT, UI_PANEL, "Sync %d  Idle %d", wait_ms, idle_ms);
-        ui_text(u, x+2, y+19, UI_ACCENT, UI_PANEL, "R   Save thread report");
+        ui_printf(u, x+2, y+19, UI_TEXT, UI_PANEL, "Sync %d  Idle %d", wait_ms, idle_ms);
+        ui_text(u, x+2, y+21, UI_ACCENT, UI_PANEL, "R   Save thread report");
     }
 }
 
@@ -889,6 +891,13 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
         u32 k = hidKeysDown();
         if (k & (KEY_A | KEY_SELECT))
             break;
+        if (k & KEY_START) {
+            ctr_edit_controls(s, true);
+            ctr_settings_save(jar, s);
+            menu_draw(s, rotated);
+            ui_present(UI_BOTTOM);
+            continue;
+        }
         if ((k & KEY_R) && s->show_fps) {
             char timing[128];
             snprintf(timing, sizeof timing, "%d FPS; ms/frame: Game %d Video %d DSP %d Sync %d Idle %d",
@@ -896,7 +905,7 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
             bool ok = ctr_save_threads(jar, timing);
             menu_draw(s, rotated);
             UiScreen *u = ui_screen(UI_BOTTOM);
-            ui_text(u, (u->w - 34) / 2 + 2, (u->h - 22) / 2 + 19, UI_ACCENT, UI_PANEL,
+            ui_text(u, (u->w - 34) / 2 + 2, (u->h - 24) / 2 + 21, UI_ACCENT, UI_PANEL,
                     ok ? "R   Saved threads.txt   " : "R   Could not save file ");
             ui_present(UI_BOTTOM);
         }
@@ -933,16 +942,15 @@ void ctr_menu_run(CtrSettings *s, const char *jar)
     }
 
     paused_ms += (uint64_t)raw_ms() - start;
-    prev_held = hidKeysHeld();
-    touching = (prev_held & KEY_TOUCH) != 0;
-    touch_consumed = true;
+    blocked = prev_held = read_buttons();
+    touching = touch_consumed = (prev_held & KEY_TOUCH) != 0;
     keypad_draw();
     push_event(EV_REFRESH, 0, 0);
 }
 
 int ctr_axis(int axis)
 {
-    return axis >= 0 && axis < 4 ? axes[axis] : 0;
+    return axis >= 0 && axis < 2 ? axes[axis] : 0;
 }
 
 static void poll_hardware(void)
@@ -964,9 +972,9 @@ static void poll_hardware(void)
     }
 
     hidScanInput();
-    u32 held = hidKeysHeld();
+    u32 held = read_buttons();
+    blocked &= held;
     u32 down = held & ~prev_held;
-    u32 up = prev_held & ~held;
     if (wifi_status != lan_status()) {
         wifi_status = lan_status();
         keypad_draw();
@@ -976,33 +984,7 @@ static void poll_hardware(void)
     /* SELECT opens the pause menu (it is not mapped to a phone key). */
     if (down & KEY_SELECT) {
         ctr_menu_run(&settings, session_jar);
-        prev_held = hidKeysHeld();
         return;
-    }
-
-    for (int i = 0; i < N_PHYSICAL; i++) {
-        if (down & physical_keys[i].mask)
-            push_event(EV_KEY_DOWN, turn_key(physical_keys[i].code), 0);
-        if (up & physical_keys[i].mask)
-            push_event(EV_KEY_UP, turn_key(physical_keys[i].code), 0);
-    }
-
-    /* Circle pad and C-stick act as the D-pad. */
-    circlePosition cp = {0, 0}, cs = {0, 0};
-    hidCircleRead(&cp);
-    hidCstickRead(&cs);
-    axes[0] = cp.dx;
-    axes[1] = cp.dy;
-    axes[2] = cs.dx;
-    axes[3] = cs.dy;
-    int dx = cp.dx + cs.dx;
-    int dy = cp.dy + cs.dy;
-    bool want[4] = { dy > 55, dy < -55, dx < -55, dx > 55 };
-    for (int d = 0; d < 4; d++) {
-        if (want[d] != pad_dir[d]) {
-            pad_dir[d] = want[d];
-            push_event(want[d] ? EV_KEY_DOWN : EV_KEY_UP, turn_key(-1 - d), 0);
-        }
     }
 
     /* Touch keypad. */
@@ -1020,12 +1002,10 @@ static void poll_hardware(void)
                     int c = (tp.px - KP_X0) / KP_CW;
                     int r = (tp.py - KP_Y0) / KP_CH;
                     show_touch_cell = r * KP_COLS + c;
-                    push_event(EV_KEY_DOWN, code, 0);
                     keypad_draw();
                 } else if (tp.py < KP_Y0) {
                     touch_code = tp.px < 160 ? -6 : -7;
                     touch_soft = tp.px < 160 ? 1 : 2;
-                    push_event(EV_KEY_DOWN, touch_code, 0);
                     keypad_draw();
                 } else {
                     touch_consumed = true;
@@ -1038,8 +1018,6 @@ static void poll_hardware(void)
         touching = false;
         touch_consumed = false;
         if (touch_code || touch_soft) {
-            if (touch_code)
-                push_event(EV_KEY_UP, touch_code, 0);
             touch_code = 0;
             touch_soft = 0;
             show_touch_cell = -1;
@@ -1047,6 +1025,8 @@ static void poll_hardware(void)
         }
     }
 
+    if (held != prev_held)
+        update_actions(held & ~blocked);
     prev_held = held;
 }
 

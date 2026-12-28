@@ -51,7 +51,7 @@ bool ctr_save_threads(const char *jar, const char *timing)
     };
     FILE *out = fopen("sdmc:/3ds/j2me/threads.txt", "wb");
     if (!out) return false;
-    fprintf(out, "Panama 1.8\n%s\n%s\nHeap: %lu of %lu bytes free\n",
+    fprintf(out, "Panama 1.9\n%s\n%s\nHeap: %lu of %lu bytes free\n",
             jar ? jar : "", timing, (unsigned long)heap_free_bytes(),
             (unsigned long)heap_total_bytes());
     for (Thread *t = vm.threads; t; t = t->next) {

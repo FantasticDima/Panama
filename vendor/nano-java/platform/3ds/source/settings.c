@@ -19,6 +19,7 @@ void ctr_settings_defaults(CtrSettings *s)
     s->font_scale = s->image_scale = 100;
     s->room = 0;
     s->volume = 80;
+    memset(s->mapping, MAP_DEFAULT, sizeof s->mapping);
 }
 
 static void ini_path(const char *jar, char *out, size_t cap)
@@ -91,6 +92,17 @@ void ctr_settings_load(const char *jar, CtrSettings *s)
             s->image_scale = atoi(val);
         else if (!strcasecmp(key, "room"))
             s->room = atoi(val);
+        else if (!strncasecmp(key, "map_", 4)) {
+            for (int i = 0; i < BTN_COUNT; i++) {
+                if (strcasecmp(key + 4, ctr_buttons[i].key)) continue;
+                for (int j = 0; j < MAP_COUNT; j++)
+                    if (!strcasecmp(val, ctr_actions[j].name)) {
+                        s->mapping[i] = j;
+                        break;
+                    }
+                break;
+            }
+        }
     }
     fclose(f);
 
@@ -128,5 +140,10 @@ void ctr_settings_save(const char *jar, const CtrSettings *s)
     fprintf(f, "room=%d\n", s->room);
     fprintf(f, "sharp=%d\n", s->sharp);
     fprintf(f, "sync=%d\n", s->sync);
+    for (int i = 0; i < BTN_COUNT; i++) {
+        unsigned action = s->mapping[i];
+        if (action != MAP_DEFAULT && action < MAP_COUNT)
+            fprintf(f, "map_%s=%s\n", ctr_buttons[i].key, ctr_actions[action].name);
+    }
     fclose(f);
 }
