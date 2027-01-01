@@ -11,3 +11,9 @@ vendor/nano-java/platform/host/**/*.h linguist-language=C
 
 vendor/nano-java/src/midp/font_data.c linguist-generated
 vendor/nano-java/src/audio/waves.h linguist-generated
+
+# Keep desktop test harnesses and asset generators out of the app language chart.
+test/*.py linguist-detectable=false
+scripts/make-art.py linguist-detectable=false
+vendor/nano-java/tests/*.py linguist-detectable=false
+vendor/nano-java/tools/*.py linguist-detectable=false
