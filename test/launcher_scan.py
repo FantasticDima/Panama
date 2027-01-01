@@ -5,7 +5,9 @@ root = pathlib.Path(__file__).resolve().parents[1] / 'vendor/nano-java'
 src = root / 'platform/3ds/source'
 code = (src / 'main.c').read_text()
 scanner = code[code.index('#include <ctype.h>'):code.index('#define LIST_ROWS')]
-scanner = scanner.replace('#include "ui.h"', '#undef CTR_APP_DIR\n#define CTR_APP_DIR "apps"')
+scanner = scanner.replace('#include "ui.h"', '''typedef uint32_t u32;
+#undef CTR_APP_DIR
+#define CTR_APP_DIR "apps"''')
 with tempfile.TemporaryDirectory() as work:
     directory = pathlib.Path(work) / 'apps'
     directory.mkdir()

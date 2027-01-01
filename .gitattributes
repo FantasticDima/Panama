@@ -1,0 +1,13 @@
+# Panama maintains these runtime and platform sources under vendor/.
+vendor/nano-java/src/** -linguist-vendored
+vendor/nano-java/classlib/src/** -linguist-vendored
+vendor/nano-java/platform/3ds/** -linguist-vendored
+vendor/nano-java/platform/host/** -linguist-vendored
+
+# The runtime and platform headers are C, not C++.
+vendor/nano-java/src/**/*.h linguist-language=C
+vendor/nano-java/platform/3ds/**/*.h linguist-language=C
+vendor/nano-java/platform/host/**/*.h linguist-language=C
+
+vendor/nano-java/src/midp/font_data.c linguist-generated
+vendor/nano-java/src/audio/waves.h linguist-generated
